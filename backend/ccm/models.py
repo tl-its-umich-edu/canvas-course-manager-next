@@ -1,3 +1,18 @@
 from django.db import models
 
-# Create your models here.
+
+class EnrollmentRecord(models.Model):
+    canvas_enrollment_id = models.BigIntegerField()
+    login_id = models.CharField(max_length=255)
+    name = models.CharField(max_length=255)
+    course_id = models.BigIntegerField(db_index=True)
+    section_id = models.BigIntegerField()
+    enrollment_state = models.CharField(max_length=32)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class DeletionOutcome(models.Model):
+    enrollment_record = models.OneToOneField(EnrollmentRecord, on_delete=models.CASCADE)
+    success = models.BooleanField()
+    failure_reason = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
