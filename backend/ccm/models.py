@@ -1,4 +1,5 @@
 from django.db import models
+from django.utils import timezone
 
 
 class EnrollmentRecord(models.Model):
@@ -8,7 +9,7 @@ class EnrollmentRecord(models.Model):
     course_id = models.BigIntegerField(db_index=True)
     section_id = models.BigIntegerField()
     enrollment_state = models.CharField(max_length=32)
-    created_at = models.DateTimeField(auto_now_add=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
 
 
 class DeletionOutcome(models.Model):

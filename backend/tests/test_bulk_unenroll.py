@@ -56,7 +56,9 @@ class BulkUnenrollTests(APITestCase):
         self.assertIn('no readable login ID', logs.output[0])
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(Task.objects.get(pk=response.json()['task_id']).success)
+        task = Task.objects.get(pk=response.json()['task_id'])
+        self.assertTrue(task.success)
+        self.assertTrue(task.name.startswith('c10-s20-unenroll-'))
         self.assertEqual(self.credentials.call_args.args[0].user, self.user)
         self.assertEqual([call.args for call in self.canvas_request.call_args_list], [
             ('GET', 'sections/20/enrollments'), ('GET', 'sections/20/enrollments?page=2'),
@@ -65,6 +67,9 @@ class BulkUnenrollTests(APITestCase):
         self.assertEqual(list(EnrollmentRecord.objects.order_by('canvas_enrollment_id').values_list(
             'canvas_enrollment_id', 'login_id', 'name', 'course_id', 'section_id', 'enrollment_state',
         )), [(7, 'target', 'Student 7', 10, 20, 'active'), (8, 'other+example.org', 'Student 8', 10, 20, 'invited')])
+        created_times = set(EnrollmentRecord.objects.values_list('created_at', flat=True))
+        self.assertEqual(len(created_times), 1)
+        self.assertGreaterEqual(created_times.pop(), before)
         self.assertFalse(DeletionOutcome.objects.exists())
 
         log = APIRequestLog.objects.get(method='POST', path=self.url, user=self.user)
@@ -98,9 +103,10 @@ class BulkUnenrollTests(APITestCase):
                 self.canvas_request.return_value = Mock(links={}, json=lambda: [
                     enrollment(1, 'target'), enrollment(2, 'other', **mismatch),
                 ])
-                # The synchronous Django Q worker re-raises a failed task's exception.
-                with self.assertRaisesMessage(ValueError, 'outside course 10, section 20'):
-                    self.client.post(self.url, {'sectionId': 20}, format='json')
+                # In sync mode the task's failure surfaces in the submit response.
+                response = self.client.post(self.url, {'sectionId': 20}, format='json')
+                self.assertEqual(response.status_code, 500)
+                self.assertIn('outside course 10, section 20', response.json()['errors'][0]['message'])
                 self.assertFalse(EnrollmentRecord.objects.exists())
 
     def test_admin_can_search_and_filter_records_by_course(self):
@@ -114,3 +120,14 @@ class BulkUnenrollTests(APITestCase):
                 response = self.client.get(url, query)
                 self.assertContains(response, 'user10')
                 self.assertNotContains(response, 'user11')
+
+    def test_admin_cannot_add_change_or_delete_records(self):
+        self.client.force_login(get_user_model().objects.create_superuser(username='ccm-admin'))
+        record = EnrollmentRecord.objects.create(canvas_enrollment_id=1, login_id='kept', name='Student',
+                                                course_id=10, section_id=20, enrollment_state='active')
+        for url in (reverse('admin:ccm_enrollmentrecord_add'),
+                    reverse('admin:ccm_enrollmentrecord_change', args=[record.pk]),
+                    reverse('admin:ccm_enrollmentrecord_delete', args=[record.pk])):
+            with self.subTest(url=url):
+                self.assertEqual(self.client.post(url, {'login_id': 'changed', 'post': 'yes'}).status_code, 403)
+        self.assertEqual(list(EnrollmentRecord.objects.values_list('login_id', flat=True)), ['kept'])

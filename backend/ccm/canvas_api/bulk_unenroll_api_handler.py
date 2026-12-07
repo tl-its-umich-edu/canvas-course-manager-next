@@ -1,4 +1,5 @@
-from django.db import DatabaseError
+from datetime import datetime
+
 from django.urls import reverse
 from django_q.tasks import async_task
 from drf_spectacular.utils import extend_schema, inline_serializer
@@ -33,18 +34,20 @@ class BulkUnenrollView(LoggingMixin, APIView):
         serializer = self.serializer_class(data=request.data)
         if not serializer.is_valid():
             errors = CanvasErrorHandler()
-            errors.handle_serializer_errors(serializer.errors, request.path, status.HTTP_400_BAD_REQUEST)
+            errors.handle_serializer_errors(serializer.errors, str(request.data), status.HTTP_400_BAD_REQUEST)
             return Response(errors.to_dict(), status=status.HTTP_400_BAD_REQUEST)
 
         data = serializer.validated_data
+        timestamp = datetime.now().strftime('%Y/%m/%d-%H:%M:%S-%f')
         try:
             task_id = async_task(
                 record_target_enrollments, course_id=course_id, section_id=data['sectionId'],
                 exclusion_list=data['exclusionList'], user_id=request.user.pk,
                 canvas_callback_url=request.build_absolute_uri(reverse('canvas-oauth-callback')),
+                task_name=f"c{course_id}-s{data['sectionId']}-unenroll-{timestamp}",
             )
-        except DatabaseError as exc:
+        except Exception as exc:
             errors = CanvasErrorHandler()
-            errors.django_q_task_error(exc, request.path)
+            errors.django_q_task_error(exc, str(request.data))
             return Response(errors.to_dict(), status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response({'task_id': task_id})

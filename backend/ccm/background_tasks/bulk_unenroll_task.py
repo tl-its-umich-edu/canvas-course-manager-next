@@ -3,6 +3,7 @@ import logging
 from canvasapi.section import Section
 from django.contrib.auth import get_user_model
 from django.test import RequestFactory
+from django.utils import timezone
 
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
 from backend.ccm.canvas_api.constants import ROLE_TO_ENROLLMENT_TYPE
@@ -20,6 +21,7 @@ def record_target_enrollments(course_id: int, section_id: int, exclusion_list: l
     canvas = CanvasCredentialManager().get_canvasapi_instance(request)
     section = Section(canvas._Canvas__requester, {'id': section_id})
     excluded = {process_login_id(entry).casefold() for entry in exclusion_list}
+    created_at = timezone.now()
 
     records = []
     for enrollment in section.get_enrollments(include=['user'], per_page=100):
@@ -36,6 +38,7 @@ def record_target_enrollments(course_id: int, section_id: int, exclusion_list: l
             records.append(EnrollmentRecord(
                 canvas_enrollment_id=enrollment.id, login_id=login_id, name=user['name'],
                 course_id=course_id, section_id=section_id, enrollment_state=enrollment.enrollment_state,
+                created_at=created_at,
             ))
 
     EnrollmentRecord.objects.bulk_create(records)
