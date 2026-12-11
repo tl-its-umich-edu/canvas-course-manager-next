@@ -1,4 +1,5 @@
 from backend.ccm.canvas_api.admin_sections_api_handler import CanvasAdminSectionsAPIHandler
+from backend.ccm.canvas_api.bulk_unenroll_api_handler import BulkUnenrollView
 from backend.ccm.canvas_api.canvas_user_handler import CanvasUserHandler
 from backend.ccm.canvas_api.course_api_handler import CanvasCourseAPIHandler
 from django.urls import path
@@ -10,6 +11,7 @@ from backend.ccm.canvas_api.canvas_create_user_handler import CanvasCreateUserHa
 
 urlpatterns = [
   path('course/<int:course_id>', CanvasCourseAPIHandler.as_view() , name='course'),
+  path('course/<int:course_id>/unenroll', BulkUnenrollView.as_view(), name='bulkUnenroll'),
   path('course/<int:course_id>/sections', CanvasCourseSectionAPIHandler.as_view() , name='courseSection'),
   path('sections/students', CanvasSectionEnrollmentsAPIHandler.as_view() , name='sectionEnrollments'),
   path('course/<int:course_id>/sections/<int:section_id>/enroll', SingleSectionEnrollmentView.as_view(), name='singleSectionEnrollments'),
