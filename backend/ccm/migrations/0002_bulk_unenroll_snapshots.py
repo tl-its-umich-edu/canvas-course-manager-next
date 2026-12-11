@@ -15,7 +15,7 @@ class Migration(migrations.Migration):
 
     operations = [
         migrations.CreateModel(
-            name='EnrollmentRecord',
+            name='EnrollmentSnapshot',
             fields=[
                 ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
                 ('canvas_enrollment_id', models.BigIntegerField()),
@@ -28,13 +28,13 @@ class Migration(migrations.Migration):
             ],
         ),
         migrations.CreateModel(
-            name='DeletionOutcome',
+            name='EnrollmentDeletionOutcome',
             fields=[
                 ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
                 ('success', models.BooleanField()),
                 ('failure_reason', models.TextField(blank=True)),
                 ('created_at', models.DateTimeField(auto_now_add=True)),
-                ('enrollment_record', models.OneToOneField(on_delete=django.db.models.deletion.CASCADE, to='ccm.enrollmentrecord')),
+                ('enrollment_snapshot', models.OneToOneField(on_delete=django.db.models.deletion.CASCADE, to='ccm.enrollmentsnapshot')),
             ],
         ),
     ]

@@ -1,12 +1,11 @@
 from django.contrib import admin
 
-from .models import EnrollmentRecord
+from .models import EnrollmentSnapshot
 
 
-@admin.register(EnrollmentRecord)
-class EnrollmentRecordAdmin(admin.ModelAdmin):
-    list_display = ('course_id', 'section_id', 'canvas_enrollment_id', 'login_id', 'name',
-                    'enrollment_state', 'created_at')
+@admin.register(EnrollmentSnapshot)
+class EnrollmentSnapshotAdmin(admin.ModelAdmin):
+    list_display = ('course_id', 'section_id', 'login_id', 'name', 'enrollment_state', 'created_at')
     list_filter = ('course_id',)
     search_fields = ('=course_id', 'login_id', 'name')
     ordering = ('-created_at', 'id')

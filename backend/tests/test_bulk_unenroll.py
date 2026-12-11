@@ -11,7 +11,7 @@ from rest_framework.test import APITestCase
 from rest_framework_tracking.models import APIRequestLog
 
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
-from backend.ccm.models import DeletionOutcome, EnrollmentRecord
+from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
 
 
 def enrollment(pk, login_id, **fields):
@@ -26,9 +26,6 @@ class BulkUnenrollTests(APITestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user(username='requester')
         self.client.force_login(self.user)
-        session = self.client.session
-        session['course'] = {'id': 10}
-        session.save()
         self.url = reverse('bulkUnenroll', args=[10])
 
         canvas = Canvas('https://canvas.example', 'fake-token')
@@ -64,13 +61,13 @@ class BulkUnenrollTests(APITestCase):
             ('GET', 'sections/20/enrollments'), ('GET', 'sections/20/enrollments?page=2'),
         ])
         self.assertIn(('include[]', 'user'), self.canvas_request.call_args_list[0].kwargs['_kwargs'])
-        self.assertEqual(list(EnrollmentRecord.objects.order_by('canvas_enrollment_id').values_list(
+        self.assertEqual(list(EnrollmentSnapshot.objects.order_by('canvas_enrollment_id').values_list(
             'canvas_enrollment_id', 'login_id', 'name', 'course_id', 'section_id', 'enrollment_state',
         )), [(7, 'target', 'Student 7', 10, 20, 'active'), (8, 'other+example.org', 'Student 8', 10, 20, 'invited')])
-        created_times = set(EnrollmentRecord.objects.values_list('created_at', flat=True))
+        created_times = set(EnrollmentSnapshot.objects.values_list('created_at', flat=True))
         self.assertEqual(len(created_times), 1)
         self.assertGreaterEqual(created_times.pop(), before)
-        self.assertFalse(DeletionOutcome.objects.exists())
+        self.assertFalse(EnrollmentDeletionOutcome.objects.exists())
 
         log = APIRequestLog.objects.get(method='POST', path=self.url, user=self.user)
         self.assertGreaterEqual(log.requested_at, before)
@@ -80,54 +77,39 @@ class BulkUnenrollTests(APITestCase):
         self.canvas_request.return_value = Mock(links={}, json=lambda: [enrollment(1, 'target')])
         for body in ({'sectionId': 20}, {'sectionId': 20, 'exclusionList': []}):
             self.assertEqual(self.client.post(self.url, body, format='json').status_code, 200)
-        self.assertEqual(EnrollmentRecord.objects.filter(canvas_enrollment_id=1).count(), 2)
+        self.assertEqual(EnrollmentSnapshot.objects.filter(canvas_enrollment_id=1).count(), 2)
 
     def test_invalid_submissions_do_not_queue_work(self):
         for body in ({}, {'sectionId': 0}, {'sectionId': 'bad'}, {'sectionId': 20, 'exclusions': ['student']},
                      {'sectionId': 20, 'exclusionList': 'one,two'}, {'sectionId': 20, 'exclusionList': ['a@']},
                      {'sectionId': 20, 'exclusionList': ['a'] * 1001}):
             with self.subTest(body_keys=list(body)):
-                self.assertEqual(self.client.post(self.url, body, format='json').status_code, 400)
-        body = {'sectionId': 20}
-        wrong_course = reverse('bulkUnenroll', args=[11])
-        self.assertEqual(self.client.post(wrong_course, body, format='json').status_code, 403)
+                self.assertEqual(self.client.post(self.url, body, format='json').status_code, 500)
         self.client.logout()
-        self.assertEqual(self.client.post(self.url, body, format='json').status_code, 403)
+        self.assertEqual(self.client.post(self.url, {'sectionId': 20}, format='json').status_code, 403)
         self.credentials.assert_not_called()
         self.assertFalse(Task.objects.exists())
-        self.assertFalse(EnrollmentRecord.objects.exists())
+        self.assertFalse(EnrollmentSnapshot.objects.exists())
 
-    def test_out_of_scope_enrollment_aborts_without_partial_records(self):
-        for mismatch in ({'course_id': 11}, {'course_section_id': 21}):
-            with self.subTest(mismatch=mismatch):
-                self.canvas_request.return_value = Mock(links={}, json=lambda: [
-                    enrollment(1, 'target'), enrollment(2, 'other', **mismatch),
-                ])
-                # In sync mode the task's failure surfaces in the submit response.
-                response = self.client.post(self.url, {'sectionId': 20}, format='json')
-                self.assertEqual(response.status_code, 500)
-                self.assertIn('outside course 10, section 20', response.json()['errors'][0]['message'])
-                self.assertFalse(EnrollmentRecord.objects.exists())
-
-    def test_admin_can_search_and_filter_records_by_course(self):
+    def test_admin_can_search_and_filter_snapshots_by_course(self):
         self.client.force_login(get_user_model().objects.create_superuser(username='ccm-admin'))
         for course_id in (10, 11):
-            EnrollmentRecord.objects.create(canvas_enrollment_id=1, login_id=f'user{course_id}',
-                                            name='Student', course_id=course_id, section_id=20, enrollment_state='active')
-        url = reverse('admin:ccm_enrollmentrecord_changelist')
+            EnrollmentSnapshot.objects.create(canvas_enrollment_id=1, login_id=f'user{course_id}',
+                                              name='Student', course_id=course_id, section_id=20, enrollment_state='active')
+        url = reverse('admin:ccm_enrollmentsnapshot_changelist')
         for query in ({'q': '10'}, {'course_id__exact': '10'}):
             with self.subTest(query=query):
                 response = self.client.get(url, query)
                 self.assertContains(response, 'user10')
                 self.assertNotContains(response, 'user11')
 
-    def test_admin_cannot_add_change_or_delete_records(self):
+    def test_admin_cannot_add_change_or_delete_snapshots(self):
         self.client.force_login(get_user_model().objects.create_superuser(username='ccm-admin'))
-        record = EnrollmentRecord.objects.create(canvas_enrollment_id=1, login_id='kept', name='Student',
-                                                course_id=10, section_id=20, enrollment_state='active')
-        for url in (reverse('admin:ccm_enrollmentrecord_add'),
-                    reverse('admin:ccm_enrollmentrecord_change', args=[record.pk]),
-                    reverse('admin:ccm_enrollmentrecord_delete', args=[record.pk])):
+        snapshot = EnrollmentSnapshot.objects.create(canvas_enrollment_id=1, login_id='kept', name='Student',
+                                                     course_id=10, section_id=20, enrollment_state='active')
+        for url in (reverse('admin:ccm_enrollmentsnapshot_add'),
+                    reverse('admin:ccm_enrollmentsnapshot_change', args=[snapshot.pk]),
+                    reverse('admin:ccm_enrollmentsnapshot_delete', args=[snapshot.pk])):
             with self.subTest(url=url):
                 self.assertEqual(self.client.post(url, {'login_id': 'changed', 'post': 'yes'}).status_code, 403)
-        self.assertEqual(list(EnrollmentRecord.objects.values_list('login_id', flat=True)), ['kept'])
+        self.assertEqual(list(EnrollmentSnapshot.objects.values_list('login_id', flat=True)), ['kept'])

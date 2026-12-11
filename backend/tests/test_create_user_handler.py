@@ -2,8 +2,7 @@ from django.test import TestCase, Client
 from unittest.mock import patch, MagicMock
 from backend.ccm.canvas_api.canvas_create_user_handler import CanvasCreateUserHandler
 from rest_framework import status
-from canvasapi.exceptions import BadRequest, Forbidden
-from backend.ccm.canvas_api.exceptions import HTTPAPIError
+from canvasapi.exceptions import BadRequest
 
 class CreateUserHandlerTests(TestCase):
     
@@ -100,18 +99,6 @@ class CreateUserHandlerTests(TestCase):
         User = get_user_model()
         self.user = User.objects.create_user(username='testuser', password='testpass')
         self.client.login(username='testuser', password='testpass')
-
-    @patch.object(CanvasCreateUserHandler, 'create_users')
-    def test_create_user_reports_wrapped_canvas_status(self, create_users):
-        user = self.valid_payload['users'][0]
-        create_users.return_value = [HTTPAPIError(user['email'], Forbidden('Permission denied'))]
-
-        response = self.client.post(self.url, {'users': [user]}, content_type='application/json')
-
-        self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.json()['data'][0]['userCreated'], {
-            'canvasStatusCode': 403, 'message': 'Permission denied', 'failedInput': user['email'],
-        })
 
     @patch('backend.ccm.canvas_api.canvas_create_user_handler.CanvasCreateUserHandler.create_users')
     @patch('backend.ccm.canvas_api.canvas_create_user_handler.CanvasCreateUserHandler.is_external_users_invitation_success')

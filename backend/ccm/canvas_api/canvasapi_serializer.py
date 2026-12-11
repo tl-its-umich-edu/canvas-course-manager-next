@@ -34,10 +34,11 @@ class BulkUnenrollRequestSerializer(serializers.Serializer):
     )
 
     def validate(self, data):
-        # A misspelled exclusionList must not turn into a request for the entire section.
-        unknown = self.initial_data.keys() - self.fields.keys()
-        if unknown:
-            raise serializers.ValidationError(f"Unknown fields: {', '.join(sorted(unknown))}.")
+        # A mistyped or malformed user-to-exclude must prevent the job from starting
+        # eg. invalid email address
+        disallowed_input = self.initial_data.keys() - self.fields.keys() 
+        if disallowed_input:
+            raise serializers.ValidationError(f"Invalid fields: {', '.join(sorted(disallowed_input))}.")
         return data
 
 

@@ -2,7 +2,7 @@ from django.db import models
 from django.utils import timezone
 
 
-class EnrollmentRecord(models.Model):
+class EnrollmentSnapshot(models.Model):
     canvas_enrollment_id = models.BigIntegerField()
     login_id = models.CharField(max_length=255)
     name = models.CharField(max_length=255)
@@ -12,8 +12,8 @@ class EnrollmentRecord(models.Model):
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 
 
-class DeletionOutcome(models.Model):
-    enrollment_record = models.OneToOneField(EnrollmentRecord, on_delete=models.CASCADE)
+class EnrollmentDeletionOutcome(models.Model):
+    enrollment_snapshot = models.OneToOneField(EnrollmentSnapshot, on_delete=models.CASCADE)
     success = models.BooleanField()
     failure_reason = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
