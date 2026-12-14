@@ -1,3 +1,4 @@
+from django.core.validators import validate_email
 from rest_framework import serializers
 from .constants import ALLOWED_ROLES, MAX_ALLOWED_ENROLLMENTS
 
@@ -18,6 +19,28 @@ class CourseSectionSerializer(serializers.Serializer):
 class SectionUsersSerializer(serializers.Serializer):
     loginId = serializers.CharField(required=True)
     role = serializers.CharField(required=True)
+
+
+def validate_exclusion_entry(entry: str) -> None:
+    if not (entry.isascii() and entry.isalpha()):
+        validate_email(entry)
+
+
+class BulkUnenrollRequestSerializer(serializers.Serializer):
+    sectionId = serializers.IntegerField(min_value=1)
+    exclusionList = serializers.ListField(
+        child=serializers.CharField(max_length=255, validators=[validate_exclusion_entry]),
+        max_length=1000, default=list,
+    )
+
+    def validate(self, data):
+        # A mistyped or malformed user-to-exclude must prevent the job from starting
+        # eg. invalid email address
+        disallowed_input = self.initial_data.keys() - self.fields.keys() 
+        if disallowed_input:
+            raise serializers.ValidationError(f"Invalid fields: {', '.join(sorted(disallowed_input))}.")
+        return data
+
 
 class RoleValidationMixin:
     # Accept all roles from ClientEnrollmentType (case-insensitive)
