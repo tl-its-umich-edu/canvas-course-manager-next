@@ -20,6 +20,7 @@ services:
       - 4001:4001
       - 5678:5678
       - 5679:5679
+      - 5680:5680
     volumes:
       - ./ccm_web/client/src:/code/ccm_web/client/src
       - ./backend:/code/backend
