@@ -33,6 +33,23 @@
               "host": "localhost",
           },
         "justMyCode": false
+        },
+        {
+            "name": "CCM Django Q",
+            "type": "debugpy",
+            "request": "attach",
+            "pathMappings": [
+                {
+                    "localRoot": "${workspaceFolder}",
+                    "remoteRoot": "/code"
+                }
+            ],
+            "connect": {
+              "port": 5680,
+              "host": "localhost",
+          },
+        "subProcess": true,
+        "justMyCode": false
         }
     ]
   }
