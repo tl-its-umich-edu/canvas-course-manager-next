@@ -88,7 +88,7 @@ class TestQClusterSettings(SimpleTestCase):
         # Reload settings to pick up env changes
         importlib.reload(settings)
         q = settings.Q_CLUSTER
-        self.assertEqual(q['workers'], 4)
+        self.assertEqual(q['workers'], 1)
         self.assertEqual(q['timeout'], 900)
         self.assertEqual(q['retry'], 1800)
         self.assertEqual(q['bulk'], 5)

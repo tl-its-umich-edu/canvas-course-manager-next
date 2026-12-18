@@ -327,7 +327,7 @@ DRF_TRACKING_ADMIN_LOG_READONLY = True
 # https://django-q2.readthedocs.io/en/master/configure.html
 Q_CLUSTER = {
     'name': 'CCM_Cluster',
-    'workers': int(os.getenv('Q_CLUSTER_WORKERS', 4)),
+    'workers': int(os.getenv('Q_CLUSTER_WORKERS', 1)),
     'timeout': int(os.getenv('Q_CLUSTER_TIMEOUT', 15 * 60)),  # 15 minutes in seconds
     'retry': int(os.getenv('Q_CLUSTER_RETRY', 30 * 60)),      # 30 minutes in seconds
     'bulk': int(os.getenv('Q_CLUSTER_BULK', 5)),
