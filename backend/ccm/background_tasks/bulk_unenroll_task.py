@@ -1,22 +1,38 @@
+import asyncio
 import logging
+from dataclasses import dataclass
 
+from asgiref.sync import async_to_sync
+from canvasapi.enrollment import Enrollment
 from canvasapi.section import Section
 from django.contrib.auth import get_user_model
-from django.db import DatabaseError, IntegrityError
+from django.db import DatabaseError, IntegrityError, transaction
 from django.test import RequestFactory
 from django.utils import timezone
 
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
-from backend.ccm.canvas_api.constants import ROLE_TO_ENROLLMENT_TYPE
+from backend.ccm.canvas_api.constants import MAX_CONCURRENCY, ROLE_TO_ENROLLMENT_TYPE
 from backend.ccm.canvas_api.enroll_users import process_login_id
 from canvasapi.exceptions import CanvasException
-from backend.ccm.models import EnrollmentSnapshot
+from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
 
 logger = logging.getLogger(__name__)
 
 
-def record_target_enrollments(course_id: int, section_id: int, exclusion_list: list[str],
-                              user_id: int, canvas_callback_url: str) -> None:
+@dataclass
+class TargetEnrollment:
+    enrollment: Enrollment
+    snapshot: EnrollmentSnapshot
+
+
+@dataclass
+class DeletionResult:
+    success: bool
+    failure_reason: str = ''
+
+
+def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
+                  user_id: int, canvas_callback_url: str) -> None:
     request = RequestFactory().get(canvas_callback_url)
     request.user = get_user_model().objects.get(pk=user_id)
     request.build_absolute_uri = lambda path: canvas_callback_url
@@ -30,7 +46,7 @@ def record_target_enrollments(course_id: int, section_id: int, exclusion_list: l
     excluded = {process_login_id(entry).casefold() for entry in exclusion_list}
     created_at = timezone.now()
 
-    snapshots = []
+    targets: list[TargetEnrollment] = []
     try:
         for enrollment in section.get_enrollments(include=['user'], per_page=100):
             if enrollment.course_id != course_id or enrollment.course_section_id != section_id:
@@ -44,19 +60,42 @@ def record_target_enrollments(course_id: int, section_id: int, exclusion_list: l
                 logger.warning('Skipping enrollment %s in section %s: no readable login ID.', enrollment.id, section_id)
                 continue
             if login_id.casefold() not in excluded:
-                snapshots.append(EnrollmentSnapshot(
+                targets.append(TargetEnrollment(enrollment, EnrollmentSnapshot(
                     canvas_enrollment_id=enrollment.id, login_id=login_id, name=user['name'],
                     course_id=course_id, section_id=section_id, enrollment_state=enrollment.enrollment_state,
                     created_at=created_at,
-                ))
+                )))
     except (CanvasException, Exception) as e:
         logger.error(f"Failed to retrieve and build enrollment record: {e}")
         #TODO: add to error log for final email
         return
-        
+
     try:
-        EnrollmentSnapshot.objects.bulk_create(snapshots)
+        # Saved one by one to return IDs on MySQL, and each outcome links to its snapshot.
+        with transaction.atomic():
+            for target in targets:
+                target.snapshot.save()
     except (DatabaseError, IntegrityError) as e:
         logger.error(f"Problematic database operation: {e}")
         #TODO: add to error log for final email
         return
+
+    unenroll_targets(targets)
+
+
+@async_to_sync
+async def unenroll_targets(targets: list[TargetEnrollment]) -> None:
+    semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
+    await asyncio.gather(*(unenroll_target(semaphore, target) for target in targets))
+
+
+async def unenroll_target(semaphore: asyncio.Semaphore, target: TargetEnrollment) -> None:
+    try:
+        async with semaphore:
+            await asyncio.to_thread(target.enrollment.deactivate, 'delete')
+        result = DeletionResult(success=True)
+    except Exception as e:
+        logger.error('Failed to unenroll enrollment %s: %s', target.enrollment.id, e)
+        result = DeletionResult(success=False, failure_reason=str(e))
+    await EnrollmentDeletionOutcome.objects.acreate(
+        enrollment_snapshot=target.snapshot, success=result.success, failure_reason=result.failure_reason)
