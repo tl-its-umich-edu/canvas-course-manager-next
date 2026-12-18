@@ -53,6 +53,13 @@ To debug tests, it's easiest to just change the DEBUG_REMOTE_PORT on the command
 
 It will wait for the debugger to attach for tests to run, and once you attach it will startup. 
 
+#### Debugging Django Q tasks
+Background tasks (`backend/ccm/background_tasks/`) run in separate Django Q worker processes, so the CCM Django config on 5678 does not hit breakpoints in them. In dev mode the qcluster is started under debugpy on port 5680; launch CCM Django Q to connect. Each cluster process shows up as a child debug session, and the task breakpoints hit in a worker session.
+
+- Set `Q_CLUSTER_WORKERS=1` in your `.env` to reduce the number of child sessions.
+- A worker paused longer than `Q_CLUSTER_TIMEOUT` (15 minutes by default) is killed; raise it in your `.env` for long debugging sessions.
+- Saving a Python file restarts the qcluster and drops the debug session, so re-attach afterwards.
+
 ### CCM Documentation
 GitHub Pages is used for hosting the CCM feature documentation,
 and files are placed and served from the `docs` directory.
