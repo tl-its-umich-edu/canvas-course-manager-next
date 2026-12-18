@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import dataclass
 
 from asgiref.sync import async_to_sync
 from canvasapi.enrollment import Enrollment
@@ -18,6 +19,18 @@ from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class TargetEnrollment:
+    enrollment: Enrollment
+    snapshot: EnrollmentSnapshot
+
+
+@dataclass
+class DeletionResult:
+    success: bool
+    failure_reason: str = ''
+
+
 def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
                   user_id: int, canvas_callback_url: str) -> None:
     request = RequestFactory().get(canvas_callback_url)
@@ -33,7 +46,7 @@ def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
     excluded = {process_login_id(entry).casefold() for entry in exclusion_list}
     created_at = timezone.now()
 
-    targets = []
+    targets: list[TargetEnrollment] = []
     try:
         for enrollment in section.get_enrollments(include=['user'], per_page=100):
             if enrollment.course_id != course_id or enrollment.course_section_id != section_id:
@@ -47,7 +60,7 @@ def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
                 logger.warning('Skipping enrollment %s in section %s: no readable login ID.', enrollment.id, section_id)
                 continue
             if login_id.casefold() not in excluded:
-                targets.append((enrollment, EnrollmentSnapshot(
+                targets.append(TargetEnrollment(enrollment, EnrollmentSnapshot(
                     canvas_enrollment_id=enrollment.id, login_id=login_id, name=user['name'],
                     course_id=course_id, section_id=section_id, enrollment_state=enrollment.enrollment_state,
                     created_at=created_at,
@@ -60,8 +73,8 @@ def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
     try:
         # Saved one by one to return IDs on MySQL, and each outcome links to its snapshot.
         with transaction.atomic():
-            for _, snapshot in targets:
-                snapshot.save()
+            for target in targets:
+                target.snapshot.save()
     except (DatabaseError, IntegrityError) as e:
         logger.error(f"Problematic database operation: {e}")
         #TODO: add to error log for final email
@@ -71,18 +84,18 @@ def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
 
 
 @async_to_sync
-async def unenroll_targets(targets: list[tuple[Enrollment, EnrollmentSnapshot]]) -> None:
+async def unenroll_targets(targets: list[TargetEnrollment]) -> None:
     semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
-    await asyncio.gather(*(unenroll_target(semaphore, enrollment, snapshot)
-                           for enrollment, snapshot in targets))
+    await asyncio.gather(*(unenroll_target(semaphore, target) for target in targets))
 
 
-async def unenroll_target(semaphore: asyncio.Semaphore, enrollment: Enrollment, snapshot: EnrollmentSnapshot) -> None:
+async def unenroll_target(semaphore: asyncio.Semaphore, target: TargetEnrollment) -> None:
     try:
         async with semaphore:
-            await asyncio.to_thread(enrollment.deactivate, 'delete')
-        outcome = {'success': True}
+            await asyncio.to_thread(target.enrollment.deactivate, 'delete')
+        result = DeletionResult(success=True)
     except Exception as e:
-        logger.error('Failed to unenroll enrollment %s: %s', enrollment.id, e)
-        outcome = {'success': False, 'failure_reason': str(e)}
-    await EnrollmentDeletionOutcome.objects.acreate(enrollment_snapshot=snapshot, **outcome)
+        logger.error('Failed to unenroll enrollment %s: %s', target.enrollment.id, e)
+        result = DeletionResult(success=False, failure_reason=str(e))
+    await EnrollmentDeletionOutcome.objects.acreate(
+        enrollment_snapshot=target.snapshot, success=result.success, failure_reason=result.failure_reason)

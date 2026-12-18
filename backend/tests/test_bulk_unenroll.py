@@ -38,13 +38,13 @@ class BulkUnenrollTests(APITestCase):
         ))
         self.enterContext(patch.object(Conf, 'SYNC', True))
         self.pages = []
-        self.failing = set()
-        self.canvas_request.side_effect = self.fake_canvas
+        self.failing_delete_endpoints = set()
+        self.canvas_request.side_effect = self.fake_canvas_request
 
-    def fake_canvas(self, method, endpoint, **kwargs):
+    def fake_canvas_request(self, method, endpoint, **kwargs):
         if method == 'GET':
             return self.pages.pop(0)
-        if endpoint in self.failing:
+        if endpoint in self.failing_delete_endpoints:
             raise CanvasException('Enrollment cannot be deleted')
         return Mock(json=dict)
 
@@ -104,7 +104,7 @@ class BulkUnenrollTests(APITestCase):
 
     def test_one_failed_delete_does_not_stop_the_rest_and_shows_in_admin(self):
         self.pages = [Mock(links={}, json=lambda: [enrollment(pk, f'student{pk}') for pk in (1, 2, 3)])]
-        self.failing = {'courses/10/enrollments/2'}
+        self.failing_delete_endpoints = {'courses/10/enrollments/2'}
         with self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
             response = self.client.post(self.url, {'sectionId': 20}, format='json')
 
@@ -114,23 +114,38 @@ class BulkUnenrollTests(APITestCase):
         self.assertContains(self.client.get(reverse('admin:ccm_enrollmentsnapshot_changelist')),
                             'Enrollment cannot be deleted')
 
+    def test_enrollments_outside_the_course_section_are_not_unenrolled(self):
+        self.pages = [Mock(links={}, json=lambda: [
+            enrollment(1, 'target'), enrollment(2, 'moved', course_section_id=21), enrollment(3, 'other', course_id=11),
+        ])]
+        with self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='WARNING') as logs:
+            self.client.post(self.url, {'sectionId': 20}, format='json')
+
+        self.assertEqual(sum('outside course 10, section 20' in line for line in logs.output), 2)
+        self.assertEqual([call.args for call in self.canvas_request.call_args_list if call.args[0] == 'DELETE'],
+                         [('DELETE', 'courses/10/enrollments/1')])
+        self.assertEqual(self.outcomes(), [(1, True, '')])
+
     def test_deletes_share_one_concurrency_cap(self):
         self.pages = [Mock(links={}, json=lambda: [enrollment(pk, f'student{pk}') for pk in range(1, 5)])]
         lock, active, peak = threading.Lock(), 0, 0
+        # Holds each delete until a second one is running, so the 2 allowed slots overlap on any machine.
+        both_slots_busy = threading.Barrier(2, timeout=5)
 
-        def request(method, endpoint, **kwargs):
+        def count_concurrent_deletes(method, endpoint, **kwargs):
             nonlocal active, peak
-            if method == 'GET':
-                return self.fake_canvas(method, endpoint, **kwargs)
-            with lock:
-                active += 1
-                peak = max(peak, active)
-            time.sleep(0.05)
-            with lock:
-                active -= 1
-            return Mock(json=dict)
+            if method == 'DELETE':
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                both_slots_busy.wait()
+                # Only lets a broken cap admit a 3rd delete; a correct cap gives peak == 2 without it.
+                time.sleep(0.05)
+                with lock:
+                    active -= 1
+            return self.fake_canvas_request(method, endpoint, **kwargs)
 
-        self.canvas_request.side_effect = request
+        self.canvas_request.side_effect = count_concurrent_deletes
         with patch('backend.ccm.background_tasks.bulk_unenroll_task.MAX_CONCURRENCY', 2):
             self.client.post(self.url, {'sectionId': 20}, format='json')
         self.assertEqual(peak, 2)
