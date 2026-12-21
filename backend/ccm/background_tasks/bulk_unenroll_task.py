@@ -1,13 +1,13 @@
 import asyncio
 import logging
-import random
+import secrets
 from dataclasses import dataclass, field
 
 from asgiref.sync import async_to_sync
 from canvas_oauth.exceptions import MissingTokenError
 from canvas_oauth.models import CanvasOAuth2Token
 from canvasapi.enrollment import Enrollment
-from canvasapi.exceptions import Forbidden, InvalidAccessToken, Unauthorized
+from canvasapi.exceptions import CanvasException, Forbidden, InvalidAccessToken, Unauthorized
 from canvasapi.section import Section
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import User
@@ -21,6 +21,7 @@ from backend.ccm.background_tasks.bulk_unenroll_summary import (
 )
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
 from backend.ccm.canvas_api.constants import INSUFFICIENT_SCOPES_ON_ACCESS_TOKEN, MAX_CONCURRENCY, ROLE_TO_ENROLLMENT_TYPE
+from backend.ccm.canvas_api.course_section_api_handler import is_credit_section
 from backend.ccm.canvas_api.enroll_users import process_login_id
 from backend.ccm.canvas_api.exceptions import CanvasAccessTokenException
 from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
@@ -34,6 +35,9 @@ SECTION_READ_FAILED = ("No students were unenrolled: Canvas couldn't list the se
                        "Resubmit; if it fails again, reply to this email.")
 CRASHED = 'CCM hit an error and stopped. Resubmit to unenroll the remaining students.'
 TIMED_OUT = 'CCM stopped at its 15-minute limit. Resubmit to unenroll the remaining students.'
+NOT_ELIGIBLE = ("No students were unenrolled: only non-credit sections can be bulk unenrolled, and this one is an official "
+                "MPathways section or CCM couldn't confirm it isn't.")
+UNCONFIRMED_REASON = 'CCM stopped before confirming deletion. The student may already be unenrolled.'
 
 
 class JobStopped(Exception):
@@ -87,12 +91,15 @@ def run_unenroll(job: UnenrollJob, exclusion_list: list[str], canvas_callback_ur
         logger.error(f"No usable Canvas token for user {job.user.username}")
         job.stop_reason = RENEW_ACCESS
         raise
-    section = Section(canvas._Canvas__requester, {'id': job.section_id})
     excluded = {process_login_id(entry).casefold() for entry in exclusion_list}
     student_login_ids = set()
     created_at = timezone.now()
 
     try:
+        section = canvas.get_section(job.section_id)
+        if not is_non_credit_section(section, job.course_id):
+            job.stop_reason = NOT_ELIGIBLE
+            raise JobStopped(NOT_ELIGIBLE)
         for enrollment in section.get_enrollments(include=['user'], per_page=100):
             if enrollment.course_id != job.course_id or enrollment.course_section_id != job.section_id:
                 logger.warning('Skipping enrollment %s: outside course %s, section %s.', enrollment.id, job.course_id, job.section_id)
@@ -113,6 +120,9 @@ def run_unenroll(job: UnenrollJob, exclusion_list: list[str], canvas_callback_ur
                     course_id=job.course_id, section_id=job.section_id, enrollment_state=enrollment.enrollment_state,
                     created_at=created_at,
                 )))
+    except JobStopped:
+        logger.error('Section %s in course %s is not a non-credit section.', job.section_id, job.course_id)
+        raise
     except Exception as e:
         logger.error(f"Failed to retrieve and build enrollment record: {e}")
         job.targets.clear()
@@ -130,6 +140,12 @@ def run_unenroll(job: UnenrollJob, exclusion_list: list[str], canvas_callback_ur
             target.snapshot.save()
 
     unenroll_targets(job)
+
+
+def is_non_credit_section(section: Section, course_id: int) -> bool:
+    # Only an explicit non-credit SIS ID passes; an omitted one means the requester can't read SIS IDs.
+    return (section.course_id == course_id and hasattr(section, 'sis_section_id')
+            and not is_credit_section(section.sis_section_id))
 
 
 def is_access_rejected(e: Exception) -> bool:
@@ -153,12 +169,17 @@ async def unenroll_target(semaphore: asyncio.Semaphore, job: UnenrollJob, target
         else:
             target.delete_sent = True
             try:
-                await delete_enrollment(target.enrollment)
+                await delete_enrollment(job, target.enrollment)
                 target.result = DeletionResult(success=True)
-            except Exception as e:
+            except CanvasException as e:
                 logger.error('Failed to unenroll enrollment %s: %s', target.enrollment.id, e)
                 target.result = DeletionResult(success=False, failure_reason=str(e))
                 await stop_if_access_rejected(job, e)
+            except Exception as e:
+                # Canvas never answered (dropped connection, read timeout), so it may have deleted the student.
+                # No outcome row is saved, which is how the database shows an unconfirmed delete.
+                logger.error('No answer from Canvas for enrollment %s: %s', target.enrollment.id, e)
+                return
         try:
             await EnrollmentDeletionOutcome.objects.acreate(
                 enrollment_snapshot=target.snapshot, success=target.result.success,
@@ -169,17 +190,20 @@ async def unenroll_target(semaphore: asyncio.Semaphore, job: UnenrollJob, target
             raise
 
 
-async def delete_enrollment(enrollment: Enrollment) -> None:
-    for delay in RATE_LIMIT_RETRY_DELAYS:
+async def delete_enrollment(job: UnenrollJob, enrollment: Enrollment) -> None:
+    rate_limited = None
+    for delay in (*RATE_LIMIT_RETRY_DELAYS, None):
+        if rate_limited and job.stop_reason:
+            raise rate_limited  # Another target stopped the job while this one waited.
         try:
             await asyncio.to_thread(enrollment.deactivate, 'delete')
             return
         except Forbidden as e:
             # canvasapi raises RateLimitExceeded only for a 429; Canvas also sends rate limits as a plain 403.
-            if 'rate limit exceeded' not in str(e).lower():
+            if 'rate limit exceeded' not in str(e).lower() or delay is None:
                 raise
-        await asyncio.sleep(delay + random.random()) # backoff + jitter
-    await asyncio.to_thread(enrollment.deactivate, 'delete')
+            rate_limited = e
+        await asyncio.sleep(delay + secrets.randbelow(1000) / 1000)  # backoff + up to 1s of jitter
 
 
 async def stop_if_access_rejected(job: UnenrollJob, e: Exception) -> None:
@@ -197,7 +221,7 @@ def not_attempted_reason(stop_reason: str) -> str:
 def snapshot_result(target: TargetEnrollment, stop_reason: str) -> SnapshotResult:
     if target.result is None:
         if target.delete_sent:
-            return SnapshotResult(target.snapshot, UNCONFIRMED)
+            return SnapshotResult(target.snapshot, UNCONFIRMED, UNCONFIRMED_REASON)
         return SnapshotResult(target.snapshot, NOT_ATTEMPTED, not_attempted_reason(stop_reason))
     if target.result.success:
         return SnapshotResult(target.snapshot, UNENROLLED)

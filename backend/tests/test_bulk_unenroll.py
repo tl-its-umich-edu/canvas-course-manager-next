@@ -1,11 +1,14 @@
+import asyncio
 import csv
 import io
+import secrets
 import threading
 import time
 from ast import literal_eval
 from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock, patch
 
+import requests
 from canvas_oauth.exceptions import MissingTokenError
 from canvas_oauth.models import CanvasOAuth2Token
 from canvasapi import Canvas
@@ -50,11 +53,14 @@ class BulkUnenrollTests(APITestCase):
         self.enterContext(patch.object(Conf, 'SYNC', True))
         self.enterContext(override_settings(EMAIL_DEBUG=False))
         self.pages = []
+        self.section = {'id': 20, 'course_id': 10, 'sis_section_id': None}
         self.failing_delete_endpoints = set()
         self.canvas_request.side_effect = self.fake_canvas_request
 
     def fake_canvas_request(self, method, endpoint, **kwargs):
         if method == 'GET':
+            if endpoint == 'sections/20':
+                return Mock(json=lambda: self.section)
             return self.pages.pop(0)
         if endpoint in self.failing_delete_endpoints:
             raise CanvasException('Enrollment cannot be deleted')
@@ -87,11 +93,11 @@ class BulkUnenrollTests(APITestCase):
         self.assertTrue(task.name.startswith('c10-s20-unenroll-'))
         self.assertEqual(self.credentials.call_args.args[0].user, self.user)
         calls = self.canvas_request.call_args_list
-        self.assertEqual([call.args for call in calls[:2]], [
-            ('GET', 'sections/20/enrollments'), ('GET', 'sections/20/enrollments?page=2'),
+        self.assertEqual([call.args for call in calls[:3]], [
+            ('GET', 'sections/20'), ('GET', 'sections/20/enrollments'), ('GET', 'sections/20/enrollments?page=2'),
         ])
-        self.assertIn(('include[]', 'user'), calls[0].kwargs['_kwargs'])
-        self.assertCountEqual([(call.args, call.kwargs['_kwargs']) for call in calls[2:]], [
+        self.assertIn(('include[]', 'user'), calls[1].kwargs['_kwargs'])
+        self.assertCountEqual([(call.args, call.kwargs['_kwargs']) for call in calls[3:]], [
             (('DELETE', 'courses/10/enrollments/7'), [('task', 'delete')]),
             (('DELETE', 'courses/10/enrollments/8'), [('task', 'delete')]),
         ])
@@ -198,6 +204,10 @@ class BulkUnenrollTests(APITestCase):
                 self.assertEqual(self.client.post(url, {'login_id': 'changed', 'post': 'yes'}).status_code, 403)
         self.assertEqual(list(EnrollmentSnapshot.objects.values_list('login_id', flat=True)), ['kept'])
 
+    def store_token(self):
+        CanvasOAuth2Token.objects.update_or_create(
+            user=self.user, defaults={'access_token': secrets.token_hex(8), 'expires': timezone.now()})
+
     def submit(self, **body):
         return self.client.post(self.url, {'sectionId': 20, **body}, format='json')
 
@@ -280,14 +290,14 @@ class BulkUnenrollTests(APITestCase):
         for error in (InvalidAccessToken('revoked'), Unauthorized([{'message': 'insufficient scopes on access token'}])):
             with self.subTest(error=type(error).__name__):
                 mail.outbox.clear()
-                CanvasOAuth2Token.objects.update_or_create(user=self.user, defaults={'access_token': 'a', 'expires': timezone.now()})
+                self.store_token()
                 self.canvas_request.side_effect = error
                 self.assertEqual(self.submit().status_code, 500)
                 self.assertIn('needs renewing', self.sent()[0].body)
                 self.assertFalse(CanvasOAuth2Token.objects.filter(user=self.user).exists())
 
     def test_other_section_read_failure_keeps_the_token(self):
-        CanvasOAuth2Token.objects.create(user=self.user, access_token='a', expires=timezone.now())
+        self.store_token()
         self.canvas_request.side_effect = CanvasException('boom')
         response = self.submit()
         self.assert_stopped(response, 'Stopped early: for course 10, section 20, no students were unenrolled',
@@ -305,7 +315,7 @@ class BulkUnenrollTests(APITestCase):
         self.assertNotIn('DELETE', [call.args[0] for call in self.canvas_request.call_args_list])
 
     def test_rejected_token_during_deletes_stops_the_batch_and_removes_the_token(self):
-        CanvasOAuth2Token.objects.create(user=self.user, access_token='a', expires=timezone.now())
+        self.store_token()
         self.students(1, 2, 3)
 
         def reject_second(method, endpoint, **kwargs):
@@ -331,7 +341,7 @@ class BulkUnenrollTests(APITestCase):
         self.assertEqual([(row[0], row[4]) for row in failed[1:]], [('student2', 'failed'), ('student3', 'not attempted')])
 
     def test_role_that_cannot_remove_students_keeps_the_token(self):
-        CanvasOAuth2Token.objects.create(user=self.user, access_token='a', expires=timezone.now())
+        self.store_token()
         self.students(1, 2)
         self.canvas_request.side_effect = lambda method, endpoint, **kwargs: (
             self.fake_canvas_request(method, endpoint, **kwargs) if method == 'GET'
@@ -360,7 +370,7 @@ class BulkUnenrollTests(APITestCase):
 
         self.assertEqual(response.status_code, 500)
         deletes = sum(call.args[0] == 'DELETE' for call in self.canvas_request.call_args_list)
-        message, attachments = self.sent()
+        message, _ = self.sent()
         self.assertTrue(message.subject.startswith('Stopped early: for course 10, section 20, '))
         self.assertLessEqual(deletes - len(saved), 3)
         self.assertLess(deletes, 25)
@@ -405,7 +415,7 @@ class BulkUnenrollTests(APITestCase):
 
         self.canvas_request.side_effect = limited
         with patch('backend.ccm.background_tasks.bulk_unenroll_task.asyncio.sleep', AsyncMock()) as sleep, \
-                patch('backend.ccm.background_tasks.bulk_unenroll_task.random.random', return_value=0):
+                patch('backend.ccm.background_tasks.bulk_unenroll_task.secrets.randbelow', return_value=0):
             with self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR') if failures > 3 else nullcontext():
                 self.submit()
         return [call.args[0] for call in sleep.call_args_list]
@@ -426,3 +436,75 @@ class BulkUnenrollTests(APITestCase):
     def test_other_forbidden_errors_fail_without_retrying(self):
         self.assertEqual(self.rate_limit(Forbidden('user not authorized'), 1), [])
         self.assertEqual(self.outcomes(), [(1, False, 'user not authorized')])
+
+    def test_section_that_is_not_confirmed_non_credit_deletes_nothing(self):
+        for label, section in (('credit', {'id': 20, 'course_id': 10, 'sis_section_id': '123456789'}),
+                               ('unknown credit status', {'id': 20, 'course_id': 10}),
+                               ('other course', {'id': 20, 'course_id': 99, 'sis_section_id': None})):
+            with self.subTest(label), self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
+                mail.outbox.clear()
+                self.section = section
+                self.students(1)
+                response = self.submit()
+                self.assertEqual(response.status_code, 500)
+                message, attachments = self.sent()
+                self.assertEqual(message.subject, 'Stopped early: for course 10, section 20, no students were unenrolled')
+                self.assertTrue(message.body.startswith('<p>No students were unenrolled: only non-credit sections'))
+                self.assertEqual(attachments, {})
+                self.assertNotIn('DELETE', [call.args[0] for call in self.canvas_request.call_args_list])
+                self.assertFalse(EnrollmentSnapshot.objects.exists())
+
+    def test_non_credit_section_with_a_non_numeric_sis_id_is_unenrolled(self):
+        self.section = {'id': 20, 'course_id': 10, 'sis_section_id': 'my-custom-section'}
+        self.students(1)
+        self.assertEqual(self.submit().status_code, 200)
+        self.assertEqual(self.outcomes(), [(1, True, '')])
+
+    def test_unanswered_delete_is_unconfirmed_and_has_no_outcome_row(self):
+        self.students(1, 2)
+
+        def drop_second(method, endpoint, **kwargs):
+            if method == 'DELETE' and endpoint.endswith('/2'):
+                raise requests.ConnectionError('connection reset')
+            return self.fake_canvas_request(method, endpoint, **kwargs)
+
+        self.canvas_request.side_effect = drop_second
+        with self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
+            response = self.submit()
+
+        self.assertEqual(response.status_code, 200)
+        message, attachments = self.sent()
+        self.assertEqual(message.subject, 'For course 10, section 20, 1/2 students unenrolled (1 unconfirmed)')
+        self.assertEqual(self.outcomes(), [(1, True, '')])
+        failed = attachments['failed_unenrollments_course_10_section_20.csv']
+        self.assertEqual([(row[0], row[4]) for row in failed[1:]], [('student2', 'unconfirmed')])
+
+    def test_rate_limited_retry_is_skipped_once_another_delete_stops_the_job(self):
+        self.students(1, 2)
+        second_attempted = threading.Event()
+        real_sleep = asyncio.sleep
+
+        def deletes(method, endpoint, **kwargs):
+            if method == 'DELETE' and endpoint.endswith('/2'):
+                second_attempted.set()
+                raise Forbidden('403 Forbidden (Rate Limit Exceeded)')
+            if method == 'DELETE':
+                second_attempted.wait(5)
+                raise Unauthorized([{'message': 'user not authorized to perform that action'}])
+            return self.fake_canvas_request(method, endpoint, **kwargs)
+
+        async def wait_for_the_stop(delay):
+            await real_sleep(0.3)
+
+        self.canvas_request.side_effect = deletes
+        with patch('backend.ccm.background_tasks.bulk_unenroll_task.MAX_CONCURRENCY', 2), \
+                patch('backend.ccm.background_tasks.bulk_unenroll_task.asyncio.sleep', wait_for_the_stop), \
+                self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
+            response = self.submit()
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual([call.args[1] for call in self.canvas_request.call_args_list if call.args[0] == 'DELETE'],
+                         ['courses/10/enrollments/1', 'courses/10/enrollments/2'])
+        self.assertEqual(self.outcomes(), [
+            (1, False, str(Unauthorized([{'message': 'user not authorized to perform that action'}]))),
+            (2, False, str(Forbidden('403 Forbidden (Rate Limit Exceeded)')))])
