@@ -4,6 +4,8 @@ ARG DEBIAN_VERSION=trixie
 ARG NODE_VERSION=26
 # Version of Python
 ARG PYTHON_VERSION=3.13
+# MariaDB repository release series
+ARG MARIADB_VERSION=11.8
 
 FROM node:${NODE_VERSION}-${DEBIAN_VERSION}-slim AS node-build
 WORKDIR /build/
@@ -14,6 +16,7 @@ RUN npm install
 RUN npm run build:ccm_web
 
 FROM python:${PYTHON_VERSION}-slim-${DEBIAN_VERSION}
+ARG MARIADB_VERSION
 
 COPY requirements.txt .
 RUN apt-get update && \
@@ -31,10 +34,12 @@ RUN apt-get update && \
     apt-get clean -y && \
     rm -rf /var/lib/apt/lists/*
 
-# Install MariaDB from the mariadb repository rather than using Debians 
-# https://mariadb.com/kb/en/mariadb-package-repository-setup-and-usage/
-RUN curl -LsS https://r.mariadb.com/downloads/mariadb_repo_setup | bash && \
-apt install -y --no-install-recommends libmariadb-dev
+RUN curl -fsSL https://r.mariadb.com/downloads/mariadb_repo_setup -o /tmp/mariadb_repo_setup && \
+    bash /tmp/mariadb_repo_setup --mariadb-server-version="mariadb-${MARIADB_VERSION}" && \
+    rm /tmp/mariadb_repo_setup && \
+    apt-get install -y --no-install-recommends libmariadb-dev && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir -r requirements.txt
 WORKDIR /code/ccm_web
