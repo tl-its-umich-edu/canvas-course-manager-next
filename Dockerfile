@@ -1,4 +1,11 @@
-FROM node:26-bookworm-slim AS node-build
+# Named version of Debian to use
+ARG DEBIAN_VERSION=trixie
+# Version of Node.js
+ARG NODE_VERSION=26
+# Version of Python
+ARG PYTHON_VERSION=3.13
+
+FROM node:${NODE_VERSION}-${DEBIAN_VERSION}-slim AS node-build
 WORKDIR /build/
 
 COPY ccm_web .
@@ -6,7 +13,7 @@ RUN npm install
 
 RUN npm run build:ccm_web
 
-FROM python:3.13-slim-bookworm
+FROM python:${PYTHON_VERSION}-slim-${DEBIAN_VERSION}
 
 COPY requirements.txt .
 RUN apt-get update && \
