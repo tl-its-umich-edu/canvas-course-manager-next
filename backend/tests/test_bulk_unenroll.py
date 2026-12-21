@@ -1,19 +1,30 @@
+import csv
+import io
 import threading
 import time
 from ast import literal_eval
-from unittest.mock import Mock, patch
+from contextlib import nullcontext
+from unittest.mock import AsyncMock, Mock, patch
 
+from canvas_oauth.exceptions import MissingTokenError
+from canvas_oauth.models import CanvasOAuth2Token
 from canvasapi import Canvas
-from canvasapi.exceptions import CanvasException
+from canvasapi.exceptions import CanvasException, Forbidden, InvalidAccessToken, RateLimitExceeded, Unauthorized
 from django.contrib.auth import get_user_model
+from django.core import mail
+from django.db import DatabaseError
+from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 from django_q.conf import Conf
 from django_q.models import Task
+from django_q.timeout import TimeoutHandler
 from rest_framework.test import APITestCase
 from rest_framework_tracking.models import APIRequestLog
 
+from backend.ccm.background_tasks.bulk_unenroll_task import bulk_unenroll
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
+from backend.ccm.canvas_api.exceptions import CanvasAccessTokenException
 from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
 
 
@@ -21,13 +32,13 @@ def enrollment(pk, login_id, **fields):
     return {
         'id': pk, 'type': 'StudentEnrollment', 'role': 'StudentEnrollment',
         'course_id': 10, 'course_section_id': 20, 'enrollment_state': 'active',
-        'user': {'login_id': login_id, 'name': f'Student {pk}'}, **fields,
+        'user': {'login_id': login_id, 'name': f'Student {pk}', 'sortable_name': f'Student, {pk}'}, **fields,
     }
 
 
 class BulkUnenrollTests(APITestCase):
     def setUp(self):
-        self.user = get_user_model().objects.create_user(username='requester')
+        self.user = get_user_model().objects.create_user(username='requester', email='Requester@umich.edu')
         self.client.force_login(self.user)
         self.url = reverse('bulkUnenroll', args=[10])
 
@@ -37,6 +48,7 @@ class BulkUnenrollTests(APITestCase):
             CanvasCredentialManager, 'get_canvasapi_instance', return_value=canvas,
         ))
         self.enterContext(patch.object(Conf, 'SYNC', True))
+        self.enterContext(override_settings(EMAIL_DEBUG=False))
         self.pages = []
         self.failing_delete_endpoints = set()
         self.canvas_request.side_effect = self.fake_canvas_request
@@ -185,3 +197,232 @@ class BulkUnenrollTests(APITestCase):
             with self.subTest(url=url):
                 self.assertEqual(self.client.post(url, {'login_id': 'changed', 'post': 'yes'}).status_code, 403)
         self.assertEqual(list(EnrollmentSnapshot.objects.values_list('login_id', flat=True)), ['kept'])
+
+    def submit(self, **body):
+        return self.client.post(self.url, {'sectionId': 20, **body}, format='json')
+
+    def students(self, *pks):
+        self.pages = [Mock(links={}, json=lambda: [enrollment(pk, f'student{pk}') for pk in pks])]
+
+    def sent(self):
+        self.assertEqual(len(mail.outbox), 1)
+        message = mail.outbox[0]
+        self.assertEqual(message.to, ['requester@umich.edu'])
+        return message, {name: list(csv.reader(io.StringIO(content))) for name, content, _ in message.attachments}
+
+    def test_finished_run_emails_counts_and_both_csvs(self):
+        self.pages = [Mock(links={}, json=lambda: [
+            enrollment(1, 'ann', user={'login_id': 'ann', 'name': 'Ann Lee', 'sortable_name': 'Lee, Ann Marie'}),
+            enrollment(2, 'pat+example.org', user={'login_id': 'pat+example.org', 'name': 'Pat', 'sortable_name': 'Pat'}),
+            enrollment(3, 'bad'), enrollment(4, 'keeper'),
+        ])]
+        self.failing_delete_endpoints = {'courses/10/enrollments/3'}
+        with self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
+            response = self.submit(exclusionList=['Keeper', 'jdoe', 'asmith@umich.edu'])
+
+        self.assertEqual(response.status_code, 200)
+        message, attachments = self.sent()
+        self.assertEqual(message.subject, 'For course 10, section 20, 2/3 students unenrolled (1 failed)')
+        for line in ('2 of 3 students were unenrolled from section 20 in course', "1 couldn't be unenrolled",
+                     'Exclusions that matched no student: jdoe, asmith@umich.edu', 'Multiple sections'):
+            self.assertIn(line, message.body)
+        self.assertEqual(attachments, {
+            'successful_unenrollments_course_10_section_20.csv': [
+                ['LOGIN_ID', 'ROLE', 'SECTION_ID', 'FIRST_NAME', 'LAST_NAME'],
+                ['ann', 'student', '20', 'Ann Marie', 'Lee'], ['pat+example.org', 'student', '20', '', 'Pat']],
+            'failed_unenrollments_course_10_section_20.csv': [
+                ['LOGIN_ID', 'SECTION_ID', 'FIRST_NAME', 'LAST_NAME', 'OUTCOME', 'REASON'],
+                ['bad', '20', '3', 'Student', 'failed', 'Enrollment cannot be deleted']],
+        })
+        self.assertEqual(list(EnrollmentSnapshot.objects.filter(login_id='ann').values_list('first_name', 'last_name')),
+                         [('Ann Marie', 'Lee')])
+
+    def test_all_succeeding_run_attaches_only_the_successful_csv(self):
+        self.students(1)
+        self.submit()
+        message, attachments = self.sent()
+        self.assertEqual(message.subject, 'For course 10, section 20, 1/1 students unenrolled')
+        self.assertEqual(list(attachments), ['successful_unenrollments_course_10_section_20.csv'])
+
+    def test_no_targets_after_exclusions_succeeds_without_attachments(self):
+        self.pages = [Mock(links={}, json=lambda: [enrollment(1, 'keeper')])]
+        response = self.submit(exclusionList=['keeper', 'ghost'])
+        self.assertEqual(response.status_code, 200)
+        message, attachments = self.sent()
+        self.assertEqual(message.subject, 'For course 10, section 20, no students were unenrolled')
+        self.assertIn('No students were left to unenroll in section 20 in course', message.body)
+        self.assertIn('Exclusions that matched no student: ghost', message.body)
+        self.assertEqual(attachments, {})
+        self.assertTrue(Task.objects.get(pk=response.json()['task_id']).success)
+
+    def assert_stopped(self, response, subject, first_line):
+        self.assertEqual(response.status_code, 500)
+        self.assertFalse(Task.objects.exists())
+        message, attachments = self.sent()
+        self.assertEqual(message.subject, subject)
+        self.assertTrue(message.body.startswith(f'<p>{first_line}</p>'), message.body)
+        return attachments
+
+    def test_unusable_token_stops_before_reading_the_section(self):
+        for error in (MissingTokenError(), CanvasAccessTokenException()):
+            with self.subTest(error=type(error).__name__):
+                mail.outbox.clear()
+                self.credentials.side_effect = error
+                response = self.submit()
+                self.assertEqual(response.status_code, 500)
+                message, _ = self.sent()
+                self.assertEqual(message.subject, 'Stopped early: for course 10, section 20, no students were unenrolled')
+                self.assertIn("Canvas access for your account needs renewing. Relaunch CCM from the course, then resubmit.",
+                              message.body)
+        self.canvas_request.assert_not_called()
+
+    def test_rejected_token_on_section_read_removes_the_stored_token(self):
+        for error in (InvalidAccessToken('revoked'), Unauthorized([{'message': 'insufficient scopes on access token'}])):
+            with self.subTest(error=type(error).__name__):
+                mail.outbox.clear()
+                CanvasOAuth2Token.objects.update_or_create(user=self.user, defaults={'access_token': 'a', 'expires': timezone.now()})
+                self.canvas_request.side_effect = error
+                self.assertEqual(self.submit().status_code, 500)
+                self.assertIn('needs renewing', self.sent()[0].body)
+                self.assertFalse(CanvasOAuth2Token.objects.filter(user=self.user).exists())
+
+    def test_other_section_read_failure_keeps_the_token(self):
+        CanvasOAuth2Token.objects.create(user=self.user, access_token='a', expires=timezone.now())
+        self.canvas_request.side_effect = CanvasException('boom')
+        response = self.submit()
+        self.assert_stopped(response, 'Stopped early: for course 10, section 20, no students were unenrolled',
+                            "No students were unenrolled: Canvas couldn't list the section's enrollments. "
+                            "Resubmit; if it fails again, reply to this email.")
+        self.assertTrue(CanvasOAuth2Token.objects.filter(user=self.user).exists())
+        self.assertFalse(EnrollmentSnapshot.objects.exists())
+
+    def test_snapshot_save_failure_deletes_nothing(self):
+        self.students(1, 2)
+        with patch.object(EnrollmentSnapshot, 'save', side_effect=DatabaseError('down')):
+            response = self.submit()
+        self.assert_stopped(response, 'Stopped early: for course 10, section 20, 0/2 students unenrolled (2 not attempted)',
+                            'CCM hit an error and stopped. Resubmit to unenroll the remaining students.')
+        self.assertNotIn('DELETE', [call.args[0] for call in self.canvas_request.call_args_list])
+
+    def test_rejected_token_during_deletes_stops_the_batch_and_removes_the_token(self):
+        CanvasOAuth2Token.objects.create(user=self.user, access_token='a', expires=timezone.now())
+        self.students(1, 2, 3)
+
+        def reject_second(method, endpoint, **kwargs):
+            if endpoint.endswith('/2'):
+                raise InvalidAccessToken('revoked')
+            return self.fake_canvas_request(method, endpoint, **kwargs)
+
+        self.canvas_request.side_effect = reject_second
+        with patch('backend.ccm.background_tasks.bulk_unenroll_task.MAX_CONCURRENCY', 1), \
+                self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
+            response = self.submit()
+
+        attachments = self.assert_stopped(
+            response, 'Stopped early: for course 10, section 20, 1/3 students unenrolled (1 failed, 1 not attempted)',
+            "CCM's Canvas access for your account needs renewing. Relaunch CCM from the course, then resubmit.")
+        self.assertFalse(CanvasOAuth2Token.objects.filter(user=self.user).exists())
+        self.assertEqual(self.outcomes()[0], (1, True, ''))
+        self.assertEqual([row[0] for row in self.outcomes()], [1, 2, 3])
+        self.assertTrue(self.outcomes()[2][2].startswith("Not attempted: CCM's Canvas access"))
+        self.assertEqual([call.args[1] for call in self.canvas_request.call_args_list if call.args[0] == 'DELETE'],
+                         ['courses/10/enrollments/1', 'courses/10/enrollments/2'])
+        failed = attachments['failed_unenrollments_course_10_section_20.csv']
+        self.assertEqual([(row[0], row[4]) for row in failed[1:]], [('student2', 'failed'), ('student3', 'not attempted')])
+
+    def test_role_that_cannot_remove_students_keeps_the_token(self):
+        CanvasOAuth2Token.objects.create(user=self.user, access_token='a', expires=timezone.now())
+        self.students(1, 2)
+        self.canvas_request.side_effect = lambda method, endpoint, **kwargs: (
+            self.fake_canvas_request(method, endpoint, **kwargs) if method == 'GET'
+            else (_ for _ in ()).throw(Unauthorized([{'message': 'user not authorized to perform that action'}])))
+        with patch('backend.ccm.background_tasks.bulk_unenroll_task.MAX_CONCURRENCY', 1), \
+                self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
+            response = self.submit()
+
+        self.assert_stopped(response, 'Stopped early: for course 10, section 20, 0/2 students unenrolled (1 failed, 1 not attempted)',
+                            "Your Canvas role in this course can't remove students. Reply to this email for help.")
+        self.assertTrue(CanvasOAuth2Token.objects.filter(user=self.user).exists())
+
+    def test_failed_outcome_save_stops_the_batch_and_leaves_at_most_the_cap_unconfirmed(self):
+        self.students(*range(1, 26))
+        save_outcome = EnrollmentDeletionOutcome.objects.acreate
+        saved = []
+
+        async def save_first_only(**fields):
+            if saved:
+                raise DatabaseError('down')
+            saved.append(await save_outcome(**fields))
+
+        with patch.object(EnrollmentDeletionOutcome.objects, 'acreate', side_effect=save_first_only), \
+                patch('backend.ccm.background_tasks.bulk_unenroll_task.MAX_CONCURRENCY', 3):
+            response = self.submit()
+
+        self.assertEqual(response.status_code, 500)
+        deletes = sum(call.args[0] == 'DELETE' for call in self.canvas_request.call_args_list)
+        message, attachments = self.sent()
+        self.assertTrue(message.subject.startswith('Stopped early: for course 10, section 20, '))
+        self.assertLessEqual(deletes - len(saved), 3)
+        self.assertLess(deletes, 25)
+        self.assertIn('not attempted', message.subject)
+        self.assertIn('CCM hit an error and stopped.', message.body)
+
+    def test_timeout_sends_the_email_with_unconfirmed_and_not_attempted_targets(self):
+        self.students(1, 2, 3)
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class StopWorker(BaseException):
+            pass
+
+        def block_deletes(method, endpoint, **kwargs):
+            if method == 'DELETE' and release.wait(10):
+                # Ends the orphaned event loop thread once the test is over, so the process can exit.
+                raise StopWorker
+            return self.fake_canvas_request(method, endpoint, **kwargs)
+
+        self.canvas_request.side_effect = block_deletes
+        with patch('backend.ccm.background_tasks.bulk_unenroll_task.MAX_CONCURRENCY', 1), \
+                self.assertRaises(SystemExit), TimeoutHandler(1):
+            bulk_unenroll(10, 20, [], self.user.pk, 'https://ccm.example/callback')
+
+        message, attachments = self.sent()
+        self.assertEqual(message.subject,
+                         'Stopped early: for course 10, section 20, 0/3 students unenrolled (1 unconfirmed, 2 not attempted)')
+        self.assertIn('CCM stopped at its 15-minute limit.', message.body)
+        failed = attachments['failed_unenrollments_course_10_section_20.csv']
+        self.assertEqual([row[4] for row in failed[1:]], ['unconfirmed', 'not attempted', 'not attempted'])
+
+    def rate_limit(self, error, failures):
+        self.students(1)
+        remaining = [failures]
+
+        def limited(method, endpoint, **kwargs):
+            if method == 'DELETE' and remaining[0]:
+                remaining[0] -= 1
+                raise error
+            return self.fake_canvas_request(method, endpoint, **kwargs)
+
+        self.canvas_request.side_effect = limited
+        with patch('backend.ccm.background_tasks.bulk_unenroll_task.asyncio.sleep', AsyncMock()) as sleep, \
+                patch('backend.ccm.background_tasks.bulk_unenroll_task.random.random', return_value=0):
+            with self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR') if failures > 3 else nullcontext():
+                self.submit()
+        return [call.args[0] for call in sleep.call_args_list]
+
+    def test_rate_limited_delete_is_retried_and_recorded_as_unenrolled(self):
+        for error in (RateLimitExceeded('Rate Limit Exceeded. X-Rate-Limit-Remaining: 0'), Forbidden('403 Forbidden (Rate Limit Exceeded)')):
+            with self.subTest(error=type(error).__name__):
+                EnrollmentDeletionOutcome.objects.all().delete()
+                self.assertEqual(self.rate_limit(error, 2), [1, 2])
+                self.assertEqual(self.outcomes(), [(1, True, '')])
+
+    def test_delete_that_stays_rate_limited_is_recorded_as_failed(self):
+        error = Forbidden('403 Forbidden (Rate Limit Exceeded)')
+        self.assertEqual(self.rate_limit(error, 10), [1, 2, 4])
+        self.assertEqual(self.outcomes(), [(1, False, str(error))])
+        self.assertEqual(sum(call.args[0] == 'DELETE' for call in self.canvas_request.call_args_list), 4)
+
+    def test_other_forbidden_errors_fail_without_retrying(self):
+        self.assertEqual(self.rate_limit(Forbidden('user not authorized'), 1), [])
+        self.assertEqual(self.outcomes(), [(1, False, 'user not authorized')])

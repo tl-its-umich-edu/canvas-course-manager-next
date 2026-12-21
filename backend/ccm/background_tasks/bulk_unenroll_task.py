@@ -1,28 +1,43 @@
 import asyncio
 import logging
-from dataclasses import dataclass
+import random
+from dataclasses import dataclass, field
 
 from asgiref.sync import async_to_sync
+from canvas_oauth.exceptions import MissingTokenError
+from canvas_oauth.models import CanvasOAuth2Token
 from canvasapi.enrollment import Enrollment
+from canvasapi.exceptions import Forbidden, InvalidAccessToken, Unauthorized
 from canvasapi.section import Section
 from django.contrib.auth import get_user_model
-from django.db import DatabaseError, IntegrityError, transaction
+from django.contrib.auth.models import User
+from django.db import transaction
 from django.test import RequestFactory
 from django.utils import timezone
+from django_q.exceptions import TimeoutException
 
+from backend.ccm.background_tasks.bulk_unenroll_summary import (
+    FAILED, NOT_ATTEMPTED, UNCONFIRMED, UNENROLLED, SnapshotResult, send_unenroll_summary,
+)
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
-from backend.ccm.canvas_api.constants import MAX_CONCURRENCY, ROLE_TO_ENROLLMENT_TYPE
+from backend.ccm.canvas_api.constants import INSUFFICIENT_SCOPES_ON_ACCESS_TOKEN, MAX_CONCURRENCY, ROLE_TO_ENROLLMENT_TYPE
 from backend.ccm.canvas_api.enroll_users import process_login_id
-from canvasapi.exceptions import CanvasException
+from backend.ccm.canvas_api.exceptions import CanvasAccessTokenException
 from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
 
 logger = logging.getLogger(__name__)
 
+RATE_LIMIT_RETRY_DELAYS = (1, 2, 4)
+RENEW_ACCESS = "CCM's Canvas access for your account needs renewing. Relaunch CCM from the course, then resubmit."
+CANNOT_REMOVE_STUDENTS = "Your Canvas role in this course can't remove students. Reply to this email for help."
+SECTION_READ_FAILED = ("No students were unenrolled: Canvas couldn't list the section's enrollments. "
+                       "Resubmit; if it fails again, reply to this email.")
+CRASHED = 'CCM hit an error and stopped. Resubmit to unenroll the remaining students.'
+TIMED_OUT = 'CCM stopped at its 15-minute limit. Resubmit to unenroll the remaining students.'
 
-@dataclass
-class TargetEnrollment:
-    enrollment: Enrollment
-    snapshot: EnrollmentSnapshot
+
+class JobStopped(Exception):
+    pass
 
 
 @dataclass
@@ -31,71 +46,169 @@ class DeletionResult:
     failure_reason: str = ''
 
 
+@dataclass
+class TargetEnrollment:
+    enrollment: Enrollment
+    snapshot: EnrollmentSnapshot
+    delete_sent: bool = False
+    result: DeletionResult | None = None
+
+
+@dataclass
+class UnenrollJob:
+    course_id: int
+    section_id: int
+    user: User
+    targets: list[TargetEnrollment] = field(default_factory=list)
+    unmatched_exclusions: list[str] = field(default_factory=list)
+    stop_reason: str = ''
+
+
 def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
                   user_id: int, canvas_callback_url: str) -> None:
+    job = UnenrollJob(course_id, section_id, get_user_model().objects.get(pk=user_id))
+    # BaseException because Django Q's timeout is a SystemExit, which `except Exception` never sees.
+    try:
+        run_unenroll(job, exclusion_list, canvas_callback_url)
+    except BaseException as e:
+        job.stop_reason = job.stop_reason or (TIMED_OUT if isinstance(e, TimeoutException) else CRASHED)
+        send_summary(job)
+        raise
+    send_summary(job)
+
+
+def run_unenroll(job: UnenrollJob, exclusion_list: list[str], canvas_callback_url: str) -> None:
     request = RequestFactory().get(canvas_callback_url)
-    request.user = get_user_model().objects.get(pk=user_id)
+    request.user = job.user
     request.build_absolute_uri = lambda path: canvas_callback_url
     try:
         canvas = CanvasCredentialManager().get_canvasapi_instance(request)
-    except Exception as e:
-        logger.error(f"Failed to get Canvas API instance for user {request.user.username}: {e}")
-        #TODO: add to error log for final email
-        return
-    section = Section(canvas._Canvas__requester, {'id': section_id})
+    except (MissingTokenError, CanvasAccessTokenException):
+        logger.error(f"No usable Canvas token for user {job.user.username}")
+        job.stop_reason = RENEW_ACCESS
+        raise
+    section = Section(canvas._Canvas__requester, {'id': job.section_id})
     excluded = {process_login_id(entry).casefold() for entry in exclusion_list}
+    student_login_ids = set()
     created_at = timezone.now()
 
-    targets: list[TargetEnrollment] = []
     try:
         for enrollment in section.get_enrollments(include=['user'], per_page=100):
-            if enrollment.course_id != course_id or enrollment.course_section_id != section_id:
-                logger.warning('Skipping enrollment %s: outside course %s, section %s.', enrollment.id, course_id, section_id)
+            if enrollment.course_id != job.course_id or enrollment.course_section_id != job.section_id:
+                logger.warning('Skipping enrollment %s: outside course %s, section %s.', enrollment.id, job.course_id, job.section_id)
                 continue
             if not (enrollment.type == enrollment.role == ROLE_TO_ENROLLMENT_TYPE['student']):
                 continue
             user = getattr(enrollment, 'user', None) or {}
             login_id = user.get('login_id')
             if not login_id:
-                logger.warning('Skipping enrollment %s in section %s: no readable login ID.', enrollment.id, section_id)
+                logger.warning('Skipping enrollment %s in section %s: no readable login ID.', enrollment.id, job.section_id)
                 continue
+            student_login_ids.add(login_id.casefold())
             if login_id.casefold() not in excluded:
-                targets.append(TargetEnrollment(enrollment, EnrollmentSnapshot(
+                last_name, _, first_name = user['sortable_name'].partition(', ')
+                job.targets.append(TargetEnrollment(enrollment, EnrollmentSnapshot(
                     canvas_enrollment_id=enrollment.id, login_id=login_id, name=user['name'],
-                    course_id=course_id, section_id=section_id, enrollment_state=enrollment.enrollment_state,
+                    first_name=first_name, last_name=last_name,
+                    course_id=job.course_id, section_id=job.section_id, enrollment_state=enrollment.enrollment_state,
                     created_at=created_at,
                 )))
-    except (CanvasException, Exception) as e:
+    except Exception as e:
         logger.error(f"Failed to retrieve and build enrollment record: {e}")
-        #TODO: add to error log for final email
-        return
+        job.targets.clear()
+        if is_access_rejected(e):
+            job.stop_reason = RENEW_ACCESS
+            CanvasOAuth2Token.objects.filter(user=job.user).delete()
+        else:
+            job.stop_reason = SECTION_READ_FAILED
+        raise
+    job.unmatched_exclusions = [entry for entry in exclusion_list if process_login_id(entry).casefold() not in student_login_ids]
 
-    try:
-        # Saved one by one to return IDs on MySQL, and each outcome links to its snapshot.
-        with transaction.atomic():
-            for target in targets:
-                target.snapshot.save()
-    except (DatabaseError, IntegrityError) as e:
-        logger.error(f"Problematic database operation: {e}")
-        #TODO: add to error log for final email
-        return
+    # Saved one by one to return IDs on MySQL, and each outcome links to its snapshot.
+    with transaction.atomic():
+        for target in job.targets:
+            target.snapshot.save()
 
-    unenroll_targets(targets)
+    unenroll_targets(job)
+
+
+def is_access_rejected(e: Exception) -> bool:
+    return isinstance(e, InvalidAccessToken) or (
+        isinstance(e, Unauthorized) and INSUFFICIENT_SCOPES_ON_ACCESS_TOKEN in str(e).lower())
 
 
 @async_to_sync
-async def unenroll_targets(targets: list[TargetEnrollment]) -> None:
+async def unenroll_targets(job: UnenrollJob) -> None:
     semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
-    await asyncio.gather(*(unenroll_target(semaphore, target) for target in targets))
+    await asyncio.gather(*(unenroll_target(semaphore, job, target) for target in job.targets))
+    if job.stop_reason:
+        raise JobStopped(job.stop_reason)
 
 
-async def unenroll_target(semaphore: asyncio.Semaphore, target: TargetEnrollment) -> None:
-    try:
-        async with semaphore:
-            await asyncio.to_thread(target.enrollment.deactivate, 'delete')
-        result = DeletionResult(success=True)
-    except Exception as e:
-        logger.error('Failed to unenroll enrollment %s: %s', target.enrollment.id, e)
-        result = DeletionResult(success=False, failure_reason=str(e))
-    await EnrollmentDeletionOutcome.objects.acreate(
-        enrollment_snapshot=target.snapshot, success=result.success, failure_reason=result.failure_reason)
+async def unenroll_target(semaphore: asyncio.Semaphore, job: UnenrollJob, target: TargetEnrollment) -> None:
+    # The slot is held until the outcome is saved, so a crash leaves at most MAX_CONCURRENCY unconfirmed deletes.
+    async with semaphore:
+        if job.stop_reason:
+            target.result = DeletionResult(success=False, failure_reason=not_attempted_reason(job.stop_reason))
+        else:
+            target.delete_sent = True
+            try:
+                await delete_enrollment(target.enrollment)
+                target.result = DeletionResult(success=True)
+            except Exception as e:
+                logger.error('Failed to unenroll enrollment %s: %s', target.enrollment.id, e)
+                target.result = DeletionResult(success=False, failure_reason=str(e))
+                await stop_if_access_rejected(job, e)
+        try:
+            await EnrollmentDeletionOutcome.objects.acreate(
+                enrollment_snapshot=target.snapshot, success=target.result.success,
+                failure_reason=target.result.failure_reason)
+        except Exception:
+            # Set before this slot is released, so a waiting target sees it and sends no new DELETE.
+            job.stop_reason = job.stop_reason or CRASHED
+            raise
+
+
+async def delete_enrollment(enrollment: Enrollment) -> None:
+    for delay in RATE_LIMIT_RETRY_DELAYS:
+        try:
+            await asyncio.to_thread(enrollment.deactivate, 'delete')
+            return
+        except Forbidden as e:
+            # canvasapi raises RateLimitExceeded only for a 429; Canvas also sends rate limits as a plain 403.
+            if 'rate limit exceeded' not in str(e).lower():
+                raise
+        await asyncio.sleep(delay + random.random()) # backoff + jitter
+    await asyncio.to_thread(enrollment.deactivate, 'delete')
+
+
+async def stop_if_access_rejected(job: UnenrollJob, e: Exception) -> None:
+    if is_access_rejected(e):
+        job.stop_reason = job.stop_reason or RENEW_ACCESS
+        await CanvasOAuth2Token.objects.filter(user=job.user).adelete()
+    elif isinstance(e, Unauthorized):
+        job.stop_reason = job.stop_reason or CANNOT_REMOVE_STUDENTS
+
+
+def not_attempted_reason(stop_reason: str) -> str:
+    return f'Not attempted: {stop_reason}'
+
+
+def snapshot_result(target: TargetEnrollment, stop_reason: str) -> SnapshotResult:
+    if target.result is None:
+        if target.delete_sent:
+            return SnapshotResult(target.snapshot, UNCONFIRMED)
+        return SnapshotResult(target.snapshot, NOT_ATTEMPTED, not_attempted_reason(stop_reason))
+    if target.result.success:
+        return SnapshotResult(target.snapshot, UNENROLLED)
+    return SnapshotResult(target.snapshot, FAILED if target.delete_sent else NOT_ATTEMPTED, target.result.failure_reason)
+
+
+def send_summary(job: UnenrollJob) -> None:
+    if not job.user.email:
+        logger.warning('User %s has no email address, so the unenroll summary for course %s, section %s cannot be sent.',
+                       job.user.username, job.course_id, job.section_id)
+        return
+    send_unenroll_summary(
+        job.user.email.lower(), job.course_id, job.section_id,
+        [snapshot_result(target, job.stop_reason) for target in job.targets], job.unmatched_exclusions, job.stop_reason)

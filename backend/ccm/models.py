@@ -6,6 +6,8 @@ class EnrollmentSnapshot(models.Model):
     canvas_enrollment_id = models.BigIntegerField()
     login_id = models.CharField(max_length=255)
     name = models.CharField(max_length=255)
+    first_name = models.CharField(max_length=255, blank=True)
+    last_name = models.CharField(max_length=255, blank=True)
     course_id = models.BigIntegerField(db_index=True)
     section_id = models.BigIntegerField()
     enrollment_state = models.CharField(max_length=32)

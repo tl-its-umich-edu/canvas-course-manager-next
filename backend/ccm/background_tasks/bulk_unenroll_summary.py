@@ -1,0 +1,78 @@
+import csv
+import io
+from dataclasses import dataclass
+
+from django.conf import settings
+
+from backend.ccm.canvas_api.email_users import send_email
+from backend.ccm.models import EnrollmentSnapshot
+
+UNENROLLED = 'unenrolled'
+FAILED = 'failed'
+UNCONFIRMED = 'unconfirmed'
+NOT_ATTEMPTED = 'not attempted'
+
+
+@dataclass
+class SnapshotResult:
+    snapshot: EnrollmentSnapshot
+    outcome: str
+    reason: str = ''
+
+
+def build_csv(header: list[str], rows: list[list]) -> str:
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(header)
+    writer.writerows(rows)
+    return output.getvalue()
+
+
+def successful_csv(results: list[SnapshotResult]) -> str:
+    return build_csv(['LOGIN_ID', 'ROLE', 'SECTION_ID', 'FIRST_NAME', 'LAST_NAME'], [
+        [r.snapshot.login_id, 'student', r.snapshot.section_id, r.snapshot.first_name, r.snapshot.last_name]
+        for r in results if r.outcome == UNENROLLED])
+
+
+def failed_csv(results: list[SnapshotResult]) -> str:
+    return build_csv(['LOGIN_ID', 'SECTION_ID', 'FIRST_NAME', 'LAST_NAME', 'OUTCOME', 'REASON'], [
+        [r.snapshot.login_id, r.snapshot.section_id, r.snapshot.first_name, r.snapshot.last_name, r.outcome, r.reason]
+        for r in results if r.outcome != UNENROLLED])
+
+
+def send_unenroll_summary(to_email: str, course_id: int, section_id: int, results: list[SnapshotResult],
+                          unmatched_exclusions: list[str], stop_reason: str = '') -> None:
+    total = len(results)
+    counts = {outcome: sum(r.outcome == outcome for r in results)
+              for outcome in (UNENROLLED, FAILED, UNCONFIRMED, NOT_ATTEMPTED)}
+    unenrolled = counts[UNENROLLED]
+    course_link = f"<a href='https://{settings.CANVAS_OAUTH_CANVAS_DOMAIN}/courses/{course_id}'>{course_id}</a>"
+
+    prefix = 'Stopped early: for' if stop_reason else 'For'
+    subject = f'{prefix} course {course_id}, section {section_id}, '
+    if total:
+        problems = ', '.join(f'{counts[o]} {o}' for o in (FAILED, UNCONFIRMED, NOT_ATTEMPTED) if counts[o])
+        subject += f'{unenrolled}/{total} students unenrolled' + (f' ({problems})' if problems else '')
+    else:
+        subject += 'no students were unenrolled'
+
+    lines = [stop_reason] if stop_reason else []
+    if total:
+        lines.append(f'{unenrolled} of {total} students were unenrolled from section {section_id} in course {course_link}.')
+        if unenrolled < total:
+            lines.append(f"{total - unenrolled} couldn't be unenrolled. Reasons are in the failed_ CSV.")
+    elif not stop_reason:
+        lines.append(f'No students were left to unenroll in section {section_id} in course {course_link}.')
+    if unmatched_exclusions:
+        lines.append(f"Exclusions that matched no student: {', '.join(unmatched_exclusions)}")
+    if unenrolled:
+        lines.append('If you need to re-add these students, remove any unnecessary rows from the successful_ CSV, '
+                     'then upload it in Add U-M Users > Multiple sections.')
+
+    suffix = f'course_{course_id}_section_{section_id}.csv'
+    attachments = [(f'{name}_unenrollments_{suffix}', content, 'text/csv') for name, content in (
+        ('successful', successful_csv(results) if unenrolled else ''),
+        ('failed', failed_csv(results) if unenrolled < total else ''),
+    ) if content]
+    send_email(to_email=to_email, subject=subject, body=''.join(f'<p>{line}</p>' for line in lines),
+               attachments=attachments)

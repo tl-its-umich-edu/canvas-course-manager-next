@@ -11,7 +11,8 @@ def send_email(
     subject: str,
     body: str,
     attachment: tuple = None,
-    connection: BaseEmailBackend = None
+    connection: BaseEmailBackend = None,
+    attachments: list[tuple] = None
 ) -> None:
     """
     Send an email to the user. If attachment is provided, add it to the email.
@@ -21,6 +22,7 @@ def send_email(
     - attachment: tuple (filename, content, mime_type) or None
     - connection: Django email backend connection for SMTP reuse. If not provided, the default connection is used.
                   For sending bulk emails, it is recommended to pass a single connection explicitly to improve efficiency.
+    - attachments: list of (filename, content, mime_type) tuples, for emails with more than one attachment
     """
     try:
         # Prefix subject if EMAIL_DEBUG is True
@@ -39,8 +41,7 @@ def send_email(
         # Add headers to suppress automatic replies (out-of-office, vacation, etc.)
         headers = getattr(settings, 'EMAIL_EXTRA_HEADERS', {}) or {}
         email.extra_headers = headers if isinstance(headers, dict) else {}
-        if attachment:
-            filename, content, mime_type = attachment
+        for filename, content, mime_type in filter(None, [attachment, *(attachments or [])]):
             email.attach(filename, content, mime_type)
         email.send()
     except (SMTPException, Exception) as e:
