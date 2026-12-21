@@ -1,4 +1,5 @@
 import csv
+import html
 import io
 from dataclasses import dataclass
 
@@ -20,6 +21,11 @@ class SnapshotResult:
     reason: str = ''
 
 
+def safe_cell(value: str) -> str:
+    # A leading = + - @ (or tab/CR) makes spreadsheet apps run the cell as a formula.
+    return f"'{value}" if value.startswith(('=', '+', '-', '@', '\t', '\r')) else value
+
+
 def build_csv(header: list[str], rows: list[list]) -> str:
     output = io.StringIO()
     writer = csv.writer(output)
@@ -30,13 +36,15 @@ def build_csv(header: list[str], rows: list[list]) -> str:
 
 def successful_csv(results: list[SnapshotResult]) -> str:
     return build_csv(['LOGIN_ID', 'ROLE', 'SECTION_ID', 'FIRST_NAME', 'LAST_NAME'], [
-        [r.snapshot.login_id, 'student', r.snapshot.section_id, r.snapshot.first_name, r.snapshot.last_name]
+        [r.snapshot.login_id, 'student', r.snapshot.section_id,
+         safe_cell(r.snapshot.first_name), safe_cell(r.snapshot.last_name)]
         for r in results if r.outcome == UNENROLLED])
 
 
 def failed_csv(results: list[SnapshotResult]) -> str:
     return build_csv(['LOGIN_ID', 'SECTION_ID', 'FIRST_NAME', 'LAST_NAME', 'OUTCOME', 'REASON'], [
-        [r.snapshot.login_id, r.snapshot.section_id, r.snapshot.first_name, r.snapshot.last_name, r.outcome, r.reason]
+        [safe_cell(r.snapshot.login_id), r.snapshot.section_id, safe_cell(r.snapshot.first_name),
+         safe_cell(r.snapshot.last_name), r.outcome, safe_cell(r.reason)]
         for r in results if r.outcome != UNENROLLED])
 
 
@@ -64,7 +72,7 @@ def send_unenroll_summary(to_email: str, course_id: int, section_id: int, result
     elif not stop_reason:
         lines.append(f'No students were left to unenroll in section {section_id} in course {course_link}.')
     if unmatched_exclusions:
-        lines.append(f"Exclusions that matched no student: {', '.join(unmatched_exclusions)}")
+        lines.append(f"Exclusions that matched no student: {html.escape(', '.join(unmatched_exclusions))}")
     if unenrolled:
         lines.append('If you need to re-add these students, remove any unnecessary rows from the successful_ CSV, '
                      'then upload it in Add U-M Users > Multiple sections.')

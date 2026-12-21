@@ -26,6 +26,7 @@ from rest_framework.test import APITestCase
 from rest_framework_tracking.models import APIRequestLog
 
 from backend.ccm.background_tasks.bulk_unenroll_task import bulk_unenroll
+from backend.ccm.canvas_api.bulk_unenroll_summary import FAILED, UNENROLLED, SnapshotResult, send_unenroll_summary
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
 from backend.ccm.canvas_api.exceptions import CanvasAccessTokenException
 from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
@@ -59,8 +60,8 @@ class BulkUnenrollTests(APITestCase):
 
     def fake_canvas_request(self, method, endpoint, **kwargs):
         if method == 'GET':
-            if endpoint == 'sections/20':
-                return Mock(json=lambda: self.section)
+            if endpoint == 'courses/10/sections':
+                return Mock(links={}, json=lambda: [self.section] if self.section else [])
             return self.pages.pop(0)
         if endpoint in self.failing_delete_endpoints:
             raise CanvasException('Enrollment cannot be deleted')
@@ -94,7 +95,7 @@ class BulkUnenrollTests(APITestCase):
         self.assertEqual(self.credentials.call_args.args[0].user, self.user)
         calls = self.canvas_request.call_args_list
         self.assertEqual([call.args for call in calls[:3]], [
-            ('GET', 'sections/20'), ('GET', 'sections/20/enrollments'), ('GET', 'sections/20/enrollments?page=2'),
+            ('GET', 'courses/10/sections'), ('GET', 'sections/20/enrollments'), ('GET', 'sections/20/enrollments?page=2'),
         ])
         self.assertIn(('include[]', 'user'), calls[1].kwargs['_kwargs'])
         self.assertCountEqual([(call.args, call.kwargs['_kwargs']) for call in calls[3:]], [
@@ -440,7 +441,7 @@ class BulkUnenrollTests(APITestCase):
     def test_section_that_is_not_confirmed_non_credit_deletes_nothing(self):
         for label, section in (('credit', {'id': 20, 'course_id': 10, 'sis_section_id': '123456789'}),
                                ('unknown credit status', {'id': 20, 'course_id': 10}),
-                               ('other course', {'id': 20, 'course_id': 99, 'sis_section_id': None})):
+                               ('not in the course', None)):
             with self.subTest(label), self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
                 mail.outbox.clear()
                 self.section = section
@@ -460,24 +461,29 @@ class BulkUnenrollTests(APITestCase):
         self.assertEqual(self.submit().status_code, 200)
         self.assertEqual(self.outcomes(), [(1, True, '')])
 
-    def test_unanswered_delete_is_unconfirmed_and_has_no_outcome_row(self):
-        self.students(1, 2)
-
-        def drop_second(method, endpoint, **kwargs):
-            if method == 'DELETE' and endpoint.endswith('/2'):
-                raise requests.ConnectionError('connection reset')
-            return self.fake_canvas_request(method, endpoint, **kwargs)
-
-        self.canvas_request.side_effect = drop_second
-        with self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
+    def test_lost_canvas_response_is_unconfirmed_and_stops_the_batch(self):
+        self.students(1, 2, 3)
+        self.canvas_request.side_effect = lambda method, endpoint, **kwargs: (
+            (_ for _ in ()).throw(requests.ConnectionError()) if endpoint.endswith('/2')
+            else self.fake_canvas_request(method, endpoint, **kwargs))
+        with patch('backend.ccm.background_tasks.bulk_unenroll_task.MAX_CONCURRENCY', 1), \
+                self.assertLogs('backend.ccm.background_tasks.bulk_unenroll_task', level='ERROR'):
             response = self.submit()
+        self.assert_stopped(
+            response, 'Stopped early: for course 10, section 20, 1/3 students unenrolled (1 unconfirmed, 1 not attempted)',
+            'CCM lost contact with Canvas and stopped. Resubmit to unenroll the remaining students.')
+        self.assertEqual([row[0] for row in self.outcomes()], [1, 3])
 
-        self.assertEqual(response.status_code, 200)
+    def test_summary_escapes_exclusions_and_neutralizes_formula_cells(self):
+        snapshot = EnrollmentSnapshot(login_id='=cmd', first_name='@Ann', last_name='-Lee', section_id=20)
+        send_unenroll_summary('requester@umich.edu', 10, 20, [
+            SnapshotResult(snapshot, UNENROLLED), SnapshotResult(snapshot, FAILED, '+boom')], ['<b>x</b>&y'])
         message, attachments = self.sent()
-        self.assertEqual(message.subject, 'For course 10, section 20, 1/2 students unenrolled (1 unconfirmed)')
-        self.assertEqual(self.outcomes(), [(1, True, '')])
-        failed = attachments['failed_unenrollments_course_10_section_20.csv']
-        self.assertEqual([(row[0], row[4]) for row in failed[1:]], [('student2', 'unconfirmed')])
+        self.assertIn('Exclusions that matched no student: &lt;b&gt;x&lt;/b&gt;&amp;y', message.body)
+        self.assertEqual(attachments['successful_unenrollments_course_10_section_20.csv'][1],
+                         ['=cmd', 'student', '20', "'@Ann", "'-Lee"])
+        self.assertEqual(attachments['failed_unenrollments_course_10_section_20.csv'][1],
+                         ["'=cmd", '20', "'@Ann", "'-Lee", 'failed', "'+boom"])
 
     def test_rate_limited_retry_is_skipped_once_another_delete_stops_the_job(self):
         self.students(1, 2)

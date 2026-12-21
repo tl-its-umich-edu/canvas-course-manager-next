@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from asgiref.sync import async_to_sync
 from canvas_oauth.exceptions import MissingTokenError
 from canvas_oauth.models import CanvasOAuth2Token
+from canvasapi import Canvas
+from canvasapi.course import Course
 from canvasapi.enrollment import Enrollment
 from canvasapi.exceptions import CanvasException, Forbidden, InvalidAccessToken, Unauthorized
 from canvasapi.section import Section
@@ -16,7 +18,7 @@ from django.test import RequestFactory
 from django.utils import timezone
 from django_q.exceptions import TimeoutException
 
-from backend.ccm.background_tasks.bulk_unenroll_summary import (
+from backend.ccm.canvas_api.bulk_unenroll_summary import (
     FAILED, NOT_ATTEMPTED, UNCONFIRMED, UNENROLLED, SnapshotResult, send_unenroll_summary,
 )
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
@@ -37,6 +39,7 @@ CRASHED = 'CCM hit an error and stopped. Resubmit to unenroll the remaining stud
 TIMED_OUT = 'CCM stopped at its 15-minute limit. Resubmit to unenroll the remaining students.'
 NOT_ELIGIBLE = ("No students were unenrolled: only non-credit sections can be bulk unenrolled, and this one is an official "
                 "MPathways section or CCM couldn't confirm it isn't.")
+LOST_CONTACT = 'CCM lost contact with Canvas and stopped. Resubmit to unenroll the remaining students.'
 UNCONFIRMED_REASON = 'CCM stopped before confirming deletion. The student may already be unenrolled.'
 
 
@@ -96,8 +99,9 @@ def run_unenroll(job: UnenrollJob, exclusion_list: list[str], canvas_callback_ur
     created_at = timezone.now()
 
     try:
-        section = canvas.get_section(job.section_id)
-        if not is_non_credit_section(section, job.course_id):
+        section = find_section(canvas, job.course_id, job.section_id)
+        # Only an explicit non-credit SIS ID passes; an omitted one means the requester can't read SIS IDs.
+        if section is None or not hasattr(section, 'sis_section_id') or is_credit_section(section.sis_section_id):
             job.stop_reason = NOT_ELIGIBLE
             raise JobStopped(NOT_ELIGIBLE)
         for enrollment in section.get_enrollments(include=['user'], per_page=100):
@@ -142,10 +146,10 @@ def run_unenroll(job: UnenrollJob, exclusion_list: list[str], canvas_callback_ur
     unenroll_targets(job)
 
 
-def is_non_credit_section(section: Section, course_id: int) -> bool:
-    # Only an explicit non-credit SIS ID passes; an omitted one means the requester can't read SIS IDs.
-    return (section.course_id == course_id and hasattr(section, 'sis_section_id')
-            and not is_credit_section(section.sis_section_id))
+def find_section(canvas: Canvas, course_id: int, section_id: int) -> Section | None:
+    # Lists the course's sections like the section picker does: GET /sections/:id is not in CCM's Canvas scopes.
+    course = Course(canvas._Canvas__requester, {'id': course_id})
+    return next((section for section in course.get_sections(per_page=100) if section.id == section_id), None)
 
 
 def is_access_rejected(e: Exception) -> bool:
@@ -177,8 +181,10 @@ async def unenroll_target(semaphore: asyncio.Semaphore, job: UnenrollJob, target
                 await stop_if_access_rejected(job, e)
             except Exception as e:
                 # Canvas never answered (dropped connection, read timeout), so it may have deleted the student.
-                # No outcome row is saved, which is how the database shows an unconfirmed delete.
+                # No outcome row is saved, which is how the database shows an unconfirmed delete. Stop sending
+                # more, so unconfirmed deletes stay within MAX_CONCURRENCY.
                 logger.error('No answer from Canvas for enrollment %s: %s', target.enrollment.id, e)
+                job.stop_reason = job.stop_reason or LOST_CONTACT
                 return
         try:
             await EnrollmentDeletionOutcome.objects.acreate(
