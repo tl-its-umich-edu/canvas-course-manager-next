@@ -51,8 +51,17 @@ def failed_csv(results: list[SnapshotResult]) -> str:
         for r in results if r.status != SnapshotStatus.UNENROLLED])
 
 
+def exclusion_lines(exclusions: list[str], unmatched: list[str] | None) -> list[str]:
+    if unmatched is None:  # The section was never read
+        return []
+    matched = [entry for entry in exclusions if entry not in unmatched]
+    groups = (('Exclusions that matched a student', matched), ('Exclusions that matched NO student', unmatched))
+    return [f"{label}: {html.escape(', '.join(entries))}" for label, entries in groups if entries]
+
+
 def send_unenroll_summary(to_email: str, course_id: int, section_id: int, results: list[SnapshotResult],
-                          unmatched_exclusions: list[str], stop_reason: str = '') -> None:
+                          exclusions: list[str], unmatched_exclusions: list[str] | None,
+                          stop_reason: str = '') -> None:
     total = len(results)
     counts = {status: sum(r.status == status for r in results) for status in SnapshotStatus}
     unenrolled = counts[SnapshotStatus.UNENROLLED]
@@ -73,8 +82,7 @@ def send_unenroll_summary(to_email: str, course_id: int, section_id: int, result
             lines.append(f"{total - unenrolled} couldn't be unenrolled. Reasons are in the failed_ CSV.")
     elif not stop_reason:
         lines.append(f'No students were left to unenroll in section {section_id} in course {course_link}.')
-    if unmatched_exclusions:
-        lines.append(f"Exclusions that matched no student: {html.escape(', '.join(unmatched_exclusions))}")
+    lines.extend(exclusion_lines(exclusions, unmatched_exclusions))
     if unenrolled:
         lines.append('If you need to re-add these students, remove any unnecessary rows from the successful_ CSV, '
                      'then upload it in Add U-M Users > Multiple sections.')

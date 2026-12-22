@@ -1,4 +1,5 @@
 from datetime import datetime
+from http import HTTPStatus
 
 from django.urls import reverse
 from django_q.tasks import async_task
@@ -46,8 +47,8 @@ class BulkUnenrollView(LoggingMixin, APIView):
                 canvas_callback_url=request.build_absolute_uri(reverse('canvas-oauth-callback')),
                 task_name=f"c{course_id}-s{data['sectionId']}-unenroll-{timestamp}",
             )
+            return Response({'task_id': task_id}, status=HTTPStatus.OK)
         except Exception as exc:
             self.canvas_error.django_q_task_error(exc, str(request.data))
             error_response = self.canvas_error.to_dict()
             return Response(error_response, status=error_response.get('statusCode'))
-        return Response({'task_id': task_id})
