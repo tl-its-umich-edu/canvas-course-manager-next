@@ -2,22 +2,25 @@ import csv
 import html
 import io
 from dataclasses import dataclass
+from enum import StrEnum
 
 from django.conf import settings
 
 from backend.ccm.canvas_api.email_users import send_email
 from backend.ccm.models import EnrollmentSnapshot
 
-UNENROLLED = 'unenrolled'
-FAILED = 'failed'
-UNCONFIRMED = 'unconfirmed'
-NOT_ATTEMPTED = 'not attempted'
+
+class SnapshotStatus(StrEnum):
+    UNENROLLED = 'unenrolled'
+    FAILED = 'failed'
+    UNCONFIRMED = 'unconfirmed'
+    NOT_ATTEMPTED = 'not attempted'
 
 
 @dataclass
 class SnapshotResult:
     snapshot: EnrollmentSnapshot
-    outcome: str
+    status: SnapshotStatus
     reason: str = ''
 
 
@@ -38,28 +41,27 @@ def successful_csv(results: list[SnapshotResult]) -> str:
     return build_csv(['LOGIN_ID', 'ROLE', 'SECTION_ID', 'FIRST_NAME', 'LAST_NAME'], [
         [r.snapshot.login_id, 'student', r.snapshot.section_id,
          safe_cell(r.snapshot.first_name), safe_cell(r.snapshot.last_name)]
-        for r in results if r.outcome == UNENROLLED])
+        for r in results if r.status == SnapshotStatus.UNENROLLED])
 
 
 def failed_csv(results: list[SnapshotResult]) -> str:
     return build_csv(['LOGIN_ID', 'SECTION_ID', 'FIRST_NAME', 'LAST_NAME', 'OUTCOME', 'REASON'], [
         [safe_cell(r.snapshot.login_id), r.snapshot.section_id, safe_cell(r.snapshot.first_name),
-         safe_cell(r.snapshot.last_name), r.outcome, safe_cell(r.reason)]
-        for r in results if r.outcome != UNENROLLED])
+         safe_cell(r.snapshot.last_name), r.status, safe_cell(r.reason)]
+        for r in results if r.status != SnapshotStatus.UNENROLLED])
 
 
 def send_unenroll_summary(to_email: str, course_id: int, section_id: int, results: list[SnapshotResult],
                           unmatched_exclusions: list[str], stop_reason: str = '') -> None:
     total = len(results)
-    counts = {outcome: sum(r.outcome == outcome for r in results)
-              for outcome in (UNENROLLED, FAILED, UNCONFIRMED, NOT_ATTEMPTED)}
-    unenrolled = counts[UNENROLLED]
+    counts = {status: sum(r.status == status for r in results) for status in SnapshotStatus}
+    unenrolled = counts[SnapshotStatus.UNENROLLED]
     course_link = f"<a href='https://{settings.CANVAS_OAUTH_CANVAS_DOMAIN}/courses/{course_id}'>{course_id}</a>"
 
     prefix = 'Stopped early: for' if stop_reason else 'For'
     subject = f'{prefix} course {course_id}, section {section_id}, '
     if total:
-        problems = ', '.join(f'{counts[o]} {o}' for o in (FAILED, UNCONFIRMED, NOT_ATTEMPTED) if counts[o])
+        problems = ', '.join(f'{counts[s]} {s}' for s in SnapshotStatus if s != SnapshotStatus.UNENROLLED and counts[s])
         subject += f'{unenrolled}/{total} students unenrolled' + (f' ({problems})' if problems else '')
     else:
         subject += 'no students were unenrolled'

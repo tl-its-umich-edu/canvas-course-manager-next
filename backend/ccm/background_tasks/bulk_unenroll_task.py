@@ -19,29 +19,19 @@ from django.utils import timezone
 from django_q.exceptions import TimeoutException
 
 from backend.ccm.canvas_api.bulk_unenroll_summary import (
-    FAILED, NOT_ATTEMPTED, UNCONFIRMED, UNENROLLED, SnapshotResult, send_unenroll_summary,
+    SnapshotResult, SnapshotStatus, send_unenroll_summary,
 )
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
-from backend.ccm.canvas_api.constants import INSUFFICIENT_SCOPES_ON_ACCESS_TOKEN, MAX_CONCURRENCY, ROLE_TO_ENROLLMENT_TYPE
+from backend.ccm.canvas_api.constants import (
+    CANNOT_REMOVE_STUDENTS, CRASHED, INSUFFICIENT_SCOPES_ON_ACCESS_TOKEN, LOST_CONTACT, MAX_CONCURRENCY, NOT_ELIGIBLE,
+    RATE_LIMIT_RETRY_DELAYS, RENEW_ACCESS, ROLE_TO_ENROLLMENT_TYPE, SECTION_READ_FAILED, TIMED_OUT, UNCONFIRMED_REASON,
+)
 from backend.ccm.canvas_api.course_section_api_handler import is_credit_section
 from backend.ccm.canvas_api.enroll_users import process_login_id
 from backend.ccm.canvas_api.exceptions import CanvasAccessTokenException
 from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
 
 logger = logging.getLogger(__name__)
-
-RATE_LIMIT_RETRY_DELAYS = (1, 2, 4)
-RENEW_ACCESS = "CCM's Canvas access for your account needs renewing. Relaunch CCM from the course, then resubmit."
-CANNOT_REMOVE_STUDENTS = "Your Canvas role in this course can't remove students. Reply to this email for help."
-SECTION_READ_FAILED = ("No students were unenrolled: Canvas couldn't list the section's enrollments. "
-                       "Resubmit; if it fails again, reply to this email.")
-CRASHED = 'CCM hit an error and stopped. Resubmit to unenroll the remaining students.'
-TIMED_OUT = 'CCM stopped at its 15-minute limit. Resubmit to unenroll the remaining students.'
-NOT_ELIGIBLE = ("No students were unenrolled: only non-credit sections can be bulk unenrolled, and this one is an official "
-                "MPathways section or CCM couldn't confirm it isn't.")
-LOST_CONTACT = 'CCM lost contact with Canvas and stopped. Resubmit to unenroll the remaining students.'
-UNCONFIRMED_REASON = 'CCM stopped before confirming deletion. The student may already be unenrolled.'
-
 
 class JobStopped(Exception):
     pass
@@ -119,8 +109,7 @@ def run_unenroll(job: UnenrollJob, exclusion_list: list[str], canvas_callback_ur
             if login_id.casefold() not in excluded:
                 last_name, _, first_name = user['sortable_name'].partition(', ')
                 job.targets.append(TargetEnrollment(enrollment, EnrollmentSnapshot(
-                    canvas_enrollment_id=enrollment.id, login_id=login_id, name=user['name'],
-                    first_name=first_name, last_name=last_name,
+                    canvas_enrollment_id=enrollment.id, login_id=login_id, first_name=first_name, last_name=last_name,
                     course_id=job.course_id, section_id=job.section_id, enrollment_state=enrollment.enrollment_state,
                     created_at=created_at,
                 )))
@@ -227,11 +216,12 @@ def not_attempted_reason(stop_reason: str) -> str:
 def snapshot_result(target: TargetEnrollment, stop_reason: str) -> SnapshotResult:
     if target.result is None:
         if target.delete_sent:
-            return SnapshotResult(target.snapshot, UNCONFIRMED, UNCONFIRMED_REASON)
-        return SnapshotResult(target.snapshot, NOT_ATTEMPTED, not_attempted_reason(stop_reason))
+            return SnapshotResult(target.snapshot, SnapshotStatus.UNCONFIRMED, UNCONFIRMED_REASON)
+        return SnapshotResult(target.snapshot, SnapshotStatus.NOT_ATTEMPTED, not_attempted_reason(stop_reason))
     if target.result.success:
-        return SnapshotResult(target.snapshot, UNENROLLED)
-    return SnapshotResult(target.snapshot, FAILED if target.delete_sent else NOT_ATTEMPTED, target.result.failure_reason)
+        return SnapshotResult(target.snapshot, SnapshotStatus.UNENROLLED)
+    status = SnapshotStatus.FAILED if target.delete_sent else SnapshotStatus.NOT_ATTEMPTED
+    return SnapshotResult(target.snapshot, status, target.result.failure_reason)
 
 
 def send_summary(job: UnenrollJob) -> None:

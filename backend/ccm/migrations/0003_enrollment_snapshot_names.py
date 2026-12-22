@@ -10,6 +10,10 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RemoveField(
+            model_name='enrollmentsnapshot',
+            name='name',
+        ),
         migrations.AddField(
             model_name='enrollmentsnapshot',
             name='first_name',

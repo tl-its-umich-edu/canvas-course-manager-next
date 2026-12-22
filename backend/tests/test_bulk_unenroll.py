@@ -26,7 +26,7 @@ from rest_framework.test import APITestCase
 from rest_framework_tracking.models import APIRequestLog
 
 from backend.ccm.background_tasks.bulk_unenroll_task import bulk_unenroll
-from backend.ccm.canvas_api.bulk_unenroll_summary import FAILED, UNENROLLED, SnapshotResult, send_unenroll_summary
+from backend.ccm.canvas_api.bulk_unenroll_summary import SnapshotResult, SnapshotStatus, send_unenroll_summary
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
 from backend.ccm.canvas_api.exceptions import CanvasAccessTokenException
 from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
@@ -103,8 +103,8 @@ class BulkUnenrollTests(APITestCase):
             (('DELETE', 'courses/10/enrollments/8'), [('task', 'delete')]),
         ])
         self.assertEqual(list(EnrollmentSnapshot.objects.order_by('canvas_enrollment_id').values_list(
-            'canvas_enrollment_id', 'login_id', 'name', 'course_id', 'section_id', 'enrollment_state',
-        )), [(7, 'target', 'Student 7', 10, 20, 'active'), (8, 'other+example.org', 'Student 8', 10, 20, 'invited')])
+            'canvas_enrollment_id', 'login_id', 'course_id', 'section_id', 'enrollment_state',
+        )), [(7, 'target', 10, 20, 'active'), (8, 'other+example.org', 10, 20, 'invited')])
         created_times = set(EnrollmentSnapshot.objects.values_list('created_at', flat=True))
         self.assertEqual(len(created_times), 1)
         self.assertGreaterEqual(created_times.pop(), before)
@@ -186,7 +186,7 @@ class BulkUnenrollTests(APITestCase):
         self.client.force_login(get_user_model().objects.create_superuser(username='ccm-admin'))
         for course_id in (10, 11):
             EnrollmentSnapshot.objects.create(canvas_enrollment_id=1, login_id=f'user{course_id}',
-                                              name='Student', course_id=course_id, section_id=20, enrollment_state='active')
+                                              course_id=course_id, section_id=20, enrollment_state='active')
         url = reverse('admin:ccm_enrollmentsnapshot_changelist')
         for query in ({'q': '10'}, {'course_id__exact': '10'}):
             with self.subTest(query=query):
@@ -196,7 +196,7 @@ class BulkUnenrollTests(APITestCase):
 
     def test_admin_cannot_add_change_or_delete_snapshots(self):
         self.client.force_login(get_user_model().objects.create_superuser(username='ccm-admin'))
-        snapshot = EnrollmentSnapshot.objects.create(canvas_enrollment_id=1, login_id='kept', name='Student',
+        snapshot = EnrollmentSnapshot.objects.create(canvas_enrollment_id=1, login_id='kept',
                                                      course_id=10, section_id=20, enrollment_state='active')
         for url in (reverse('admin:ccm_enrollmentsnapshot_add'),
                     reverse('admin:ccm_enrollmentsnapshot_change', args=[snapshot.pk]),
@@ -477,7 +477,7 @@ class BulkUnenrollTests(APITestCase):
     def test_summary_escapes_exclusions_and_neutralizes_formula_cells(self):
         snapshot = EnrollmentSnapshot(login_id='=cmd', first_name='@Ann', last_name='-Lee', section_id=20)
         send_unenroll_summary('requester@umich.edu', 10, 20, [
-            SnapshotResult(snapshot, UNENROLLED), SnapshotResult(snapshot, FAILED, '+boom')], ['<b>x</b>&y'])
+            SnapshotResult(snapshot, SnapshotStatus.UNENROLLED), SnapshotResult(snapshot, SnapshotStatus.FAILED, '+boom')], ['<b>x</b>&y'])
         message, attachments = self.sent()
         self.assertIn('Exclusions that matched no student: &lt;b&gt;x&lt;/b&gt;&amp;y', message.body)
         self.assertEqual(attachments['successful_unenrollments_course_10_section_20.csv'][1],
