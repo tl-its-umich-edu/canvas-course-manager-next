@@ -186,10 +186,7 @@ async def unenroll_target(semaphore: asyncio.Semaphore, job: UnenrollJob, target
 
 
 async def delete_enrollment(job: UnenrollJob, enrollment: Enrollment) -> None:
-    rate_limited = None
     for delay in (*RATE_LIMIT_RETRY_DELAYS, None):
-        if rate_limited and job.stop_reason:
-            raise rate_limited  # Another target stopped the job while this one waited.
         try:
             await asyncio.to_thread(enrollment.deactivate, 'delete')
             return
@@ -197,8 +194,9 @@ async def delete_enrollment(job: UnenrollJob, enrollment: Enrollment) -> None:
             # canvasapi raises RateLimitExceeded only for a 429; Canvas also sends rate limits as a plain 403.
             if 'rate limit exceeded' not in str(e).lower() or delay is None:
                 raise
-            rate_limited = e
-        await asyncio.sleep(delay + secrets.randbelow(1000) / 1000)  # backoff + up to 1s of jitter
+            await asyncio.sleep(delay + secrets.randbelow(1000) / 1000)  # backoff + up to 1s of jitter
+            if job.stop_reason:
+                raise  # Another target stopped the job while this one waited.
 
 
 async def stop_if_access_rejected(job: UnenrollJob, e: Exception) -> None:
