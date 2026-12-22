@@ -19,7 +19,7 @@ drf-spectacular==0.30.0
 markdown==3.11.4
 drf-api-tracking==1.8.4
 
-debugpy==1.8.22 # For debugging
+debugpy==1.8.23 # For debugging
 
 servestatic==3.1.0
 redis==5.3.1 # For caching
