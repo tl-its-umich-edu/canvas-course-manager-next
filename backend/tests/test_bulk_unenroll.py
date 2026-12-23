@@ -28,7 +28,7 @@ from rest_framework_tracking.models import APIRequestLog
 from backend.ccm.background_tasks.bulk_unenroll_task import bulk_unenroll
 from backend.ccm.canvas_api.bulk_unenroll_summary import SnapshotResult, SnapshotStatus, send_unenroll_summary
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
-from backend.ccm.canvas_api.constants import REAUTHORIZE_ACCESS
+from backend.ccm.canvas_api.constants import REAUTHORIZE_ACCESS, TIMED_OUT
 from backend.ccm.canvas_api.exceptions import CanvasAccessTokenException
 from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
 
@@ -397,7 +397,7 @@ class BulkUnenrollTests(APITestCase):
         self.assertIn('Canvas Course Manager stopped at its 15-minute limit.', message.body)
         failed = attachments['failed_unenrollments_course_10_section_20.csv']
         self.assertEqual([row[4] for row in failed[1:]], ['unconfirmed', 'not attempted'])
-        self.assertEqual(self.outcomes(), [(1, True, '')])
+        self.assertEqual(self.outcomes(), [(1, True, ''), (3, False, f'Not attempted: {TIMED_OUT}')])
 
     def rate_limit(self, error, failures):
         self.students(1)

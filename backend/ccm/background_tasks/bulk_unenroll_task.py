@@ -8,7 +8,6 @@ from datetime import datetime
 from asgiref.sync import async_to_sync
 from canvas_oauth.exceptions import MissingTokenError
 from canvas_oauth.models import CanvasOAuth2Token
-from canvasapi import Canvas
 from canvasapi.enrollment import Enrollment
 from canvasapi.exceptions import CanvasException, Forbidden, InvalidAccessToken, Unauthorized
 from canvasapi.section import Section
@@ -53,10 +52,12 @@ class TargetEnrollment:
 
 @dataclass
 class UnenrollJobState:
+    """What one Bulk Unenroll task knows so far.
+
+    It is kept in memory, so the summary email can still be sent in case the database
+    is the reason the task stopped.
     """
-    What one Bulk Unenroll task knows so far. It is kept in memory, so the summary email
-    can still be sent in case the database is the reason the task stopped.
-    """
+
     course_id: int
     section_id: int
     user: User
@@ -68,9 +69,9 @@ class UnenrollJobState:
 
 def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
                   user_id: int, canvas_callback_url: str) -> None:
-    """
-    Django Q task: unenrolls a section's students, except the excluded ones,
-    then emails the requester a summary, whether or not the run finished.
+    """Unenroll a section's students, except the excluded ones (Django Q task).
+
+    The requester is emailed a summary, whether or not the run finished.
     """
     job_state = UnenrollJobState(course_id, section_id, get_user_model().objects.get(pk=user_id),
                                  exclusions=exclusion_list)
@@ -147,6 +148,9 @@ def run_unenroll(job_state: UnenrollJobState, canvas_callback_url: str) -> None:
     except TimeoutException:
         # Stop new DELETEs before spending time on the save.
         job_state.stop_reason = job_state.stop_reason or TIMED_OUT
+        for target in job_state.targets:
+            if not target.delete_sent:
+                target.result = DeletionResult(success=False, failure_reason=not_attempted_reason(job_state.stop_reason))
         raise
     finally:
         logger.info('Bulk unenroll of section %s: deletes took %.1fs', job_state.section_id,
@@ -166,7 +170,7 @@ def save_snapshots(job_state: UnenrollJobState, created_at: datetime) -> None:
 
 
 def save_outcomes(job_state: UnenrollJobState) -> None:
-    # A target with no result gets no row: its DELETE is unconfirmed, or the job was cut off before reaching it.
+    # A target with no result gets no row, which is how the database shows an unconfirmed DELETE.
     not_unenrolled = [t.enrollment.id for t in job_state.targets if not (t.result and t.result.success)]
     logger.info('Section %s: %s of %s unenrolled. Enrollments not confirmed unenrolled: %s', job_state.section_id,
                 len(job_state.targets) - len(not_unenrolled), len(job_state.targets), not_unenrolled)
