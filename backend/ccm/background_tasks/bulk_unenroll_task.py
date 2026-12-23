@@ -8,6 +8,7 @@ from datetime import datetime
 from asgiref.sync import async_to_sync
 from canvas_oauth.exceptions import MissingTokenError
 from canvas_oauth.models import CanvasOAuth2Token
+from canvasapi import Canvas
 from canvasapi.enrollment import Enrollment
 from canvasapi.exceptions import CanvasException, Forbidden, InvalidAccessToken, Unauthorized
 from canvasapi.section import Section
@@ -52,12 +53,7 @@ class TargetEnrollment:
 
 @dataclass
 class UnenrollJobState:
-    """What one Bulk Unenroll task knows so far.
-
-    It is kept in memory, so the summary email can still be sent in case the database
-    is the reason the task stopped.
-    """
-
+    """What one Bulk Unenroll task knows, kept in memory"""
     course_id: int
     section_id: int
     user: User
@@ -69,10 +65,7 @@ class UnenrollJobState:
 
 def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
                   user_id: int, canvas_callback_url: str) -> None:
-    """Unenroll a section's students, except the excluded ones (Django Q task).
-
-    The requester is emailed a summary, whether or not the run finished.
-    """
+    """Django Q task: unenroll a section's students except the excluded ones, then email the requester."""
     job_state = UnenrollJobState(course_id, section_id, get_user_model().objects.get(pk=user_id),
                                  exclusions=exclusion_list)
     start_time = time.perf_counter()
@@ -100,35 +93,10 @@ def run_unenroll(job_state: UnenrollJobState, canvas_callback_url: str) -> None:
         logger.error(f"No usable Canvas token for user {job_state.user.username}")
         job_state.stop_reason = REAUTHORIZE_ACCESS
         raise
-    excluded = {process_login_id(entry).casefold() for entry in job_state.exclusions}
-    student_login_ids = set()
-    seen_enrollment_ids = set()
     created_at = timezone.now()
-
+    read_start_time = time.perf_counter()
     try:
-        section = Section(canvas._Canvas__requester, {'id': job_state.section_id})
-        for enrollment in section.get_enrollments(type=['StudentEnrollment'], include=['user'], per_page=100):
-            if enrollment.course_id != job_state.course_id or enrollment.course_section_id != job_state.section_id:
-                logger.warning('Skipping enrollment %s: outside course %s, section %s.', enrollment.id, job_state.course_id, job_state.section_id)
-                continue
-            if enrollment.id in seen_enrollment_ids:  # Canvas can repeat an enrollment across pages
-                continue
-            seen_enrollment_ids.add(enrollment.id)
-            if enrollment.role != ROLE_TO_ENROLLMENT_TYPE['student']:  # Custom roles built on Student are kept
-                continue
-            user = getattr(enrollment, 'user', None) or {}
-            login_id = user.get('login_id')
-            if not login_id:
-                logger.warning('Skipping enrollment %s in section %s: no readable login ID.', enrollment.id, job_state.section_id)
-                continue
-            student_login_ids.add(login_id.casefold())
-            if login_id.casefold() not in excluded:
-                last_name, _, first_name = user['sortable_name'].partition(', ')
-                job_state.targets.append(TargetEnrollment(enrollment, EnrollmentSnapshot(
-                    canvas_enrollment_id=enrollment.id, login_id=login_id, first_name=first_name, last_name=last_name,
-                    course_id=job_state.course_id, section_id=job_state.section_id, enrollment_state=enrollment.enrollment_state,
-                    created_at=created_at,
-                )))
+        add_targets(job_state, canvas, created_at)
     except Exception as e:
         logger.error(f"Failed to retrieve and build enrollment record: {e}")
         job_state.targets.clear()
@@ -138,8 +106,9 @@ def run_unenroll(job_state: UnenrollJobState, canvas_callback_url: str) -> None:
         else:
             job_state.stop_reason = SECTION_READ_FAILED
         raise
-    job_state.unmatched_exclusions = [
-        entry for entry in job_state.exclusions if process_login_id(entry).casefold() not in student_login_ids]
+    finally:
+        logger.info('Bulk unenroll of section %s: reading enrollments took %.1fs', job_state.section_id,
+                    time.perf_counter() - read_start_time)
 
     save_snapshots(job_state, created_at)
     deletes_start_time = time.perf_counter()
@@ -156,6 +125,38 @@ def run_unenroll(job_state: UnenrollJobState, canvas_callback_url: str) -> None:
         logger.info('Bulk unenroll of section %s: deletes took %.1fs', job_state.section_id,
                     time.perf_counter() - deletes_start_time)
         save_outcomes(job_state)
+
+
+def add_targets(job_state: UnenrollJobState, canvas: Canvas, created_at: datetime) -> None:
+    """Add the section's students to unenroll to the job state, and record the unmatched exclusions."""
+    excluded = {process_login_id(entry).casefold() for entry in job_state.exclusions}
+    student_login_ids = set()
+    seen_enrollment_ids = set()
+    section = Section(canvas._Canvas__requester, {'id': job_state.section_id})
+    for enrollment in section.get_enrollments(type=['StudentEnrollment'], include=['user'], per_page=100):
+        if enrollment.course_id != job_state.course_id or enrollment.course_section_id != job_state.section_id:
+            logger.warning('Skipping enrollment %s: outside course %s, section %s.', enrollment.id, job_state.course_id, job_state.section_id)
+            continue
+        if enrollment.id in seen_enrollment_ids:  # Canvas can repeat an enrollment across pages
+            continue
+        seen_enrollment_ids.add(enrollment.id)
+        if enrollment.role != ROLE_TO_ENROLLMENT_TYPE['student']:  # Custom roles built on Student are kept
+            continue
+        user = getattr(enrollment, 'user', None) or {}
+        login_id = user.get('login_id')
+        if not login_id:
+            logger.warning('Skipping enrollment %s in section %s: no readable login ID.', enrollment.id, job_state.section_id)
+            continue
+        student_login_ids.add(login_id.casefold())
+        if login_id.casefold() not in excluded:
+            last_name, _, first_name = user['sortable_name'].partition(', ')
+            job_state.targets.append(TargetEnrollment(enrollment, EnrollmentSnapshot(
+                canvas_enrollment_id=enrollment.id, login_id=login_id, first_name=first_name, last_name=last_name,
+                course_id=job_state.course_id, section_id=job_state.section_id, enrollment_state=enrollment.enrollment_state,
+                created_at=created_at,
+            )))
+    job_state.unmatched_exclusions = [
+        entry for entry in job_state.exclusions if process_login_id(entry).casefold() not in student_login_ids]
 
 
 def save_snapshots(job_state: UnenrollJobState, created_at: datetime) -> None:
