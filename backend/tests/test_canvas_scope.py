@@ -14,6 +14,7 @@ class TestCanvasScope(SimpleTestCase):
             'url:DELETE|/api/v1/sections/:id/crosslist',
             'url:GET|/api/v1/sections/:section_id/enrollments',
             'url:POST|/api/v1/sections/:section_id/enrollments',
+            'url:DELETE|/api/v1/courses/:course_id/enrollments/:id',
             'url:GET|/api/v1/accounts',
             'url:GET|/api/v1/accounts/:account_id/courses',
         ]
