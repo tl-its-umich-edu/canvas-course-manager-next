@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import secrets
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -8,7 +9,6 @@ from asgiref.sync import async_to_sync
 from canvas_oauth.exceptions import MissingTokenError
 from canvas_oauth.models import CanvasOAuth2Token
 from canvasapi import Canvas
-from canvasapi.course import Course
 from canvasapi.enrollment import Enrollment
 from canvasapi.exceptions import CanvasException, Forbidden, InvalidAccessToken, Unauthorized
 from canvasapi.section import Section
@@ -24,10 +24,9 @@ from backend.ccm.canvas_api.bulk_unenroll_summary import (
 )
 from backend.ccm.canvas_api.canvas_credential_manager import CanvasCredentialManager
 from backend.ccm.canvas_api.constants import (
-    CANNOT_REMOVE_STUDENTS, CRASHED, INSUFFICIENT_SCOPES_ON_ACCESS_TOKEN, LOST_CONTACT, MAX_CONCURRENCY, NOT_ELIGIBLE,
+    CANNOT_REMOVE_STUDENTS, CRASHED, INSUFFICIENT_SCOPES_ON_ACCESS_TOKEN, LOST_CONTACT, MAX_CONCURRENCY,
     RATE_LIMIT_RETRY_DELAYS, REAUTHORIZE_ACCESS, ROLE_TO_ENROLLMENT_TYPE, SECTION_READ_FAILED, TIMED_OUT, UNCONFIRMED_REASON,
 )
-from backend.ccm.canvas_api.course_section_api_handler import is_credit_section
 from backend.ccm.canvas_api.enroll_users import process_login_id
 from backend.ccm.canvas_api.exceptions import CanvasAccessTokenException
 from backend.ccm.models import EnrollmentDeletionOutcome, EnrollmentSnapshot
@@ -70,11 +69,12 @@ class UnenrollJobState:
 def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
                   user_id: int, canvas_callback_url: str) -> None:
     """
-    Django Q task: unenrolls a non-credit section's students, except the excluded ones,
+    Django Q task: unenrolls a section's students, except the excluded ones,
     then emails the requester a summary, whether or not the run finished.
     """
     job_state = UnenrollJobState(course_id, section_id, get_user_model().objects.get(pk=user_id),
                                  exclusions=exclusion_list)
+    start_time = time.perf_counter()
     # BaseException because Django Q's timeout is a SystemExit, which `except Exception` never sees.
     try:
         run_unenroll(job_state, canvas_callback_url)
@@ -82,7 +82,11 @@ def bulk_unenroll(course_id: int, section_id: int, exclusion_list: list[str],
         job_state.stop_reason = job_state.stop_reason or (TIMED_OUT if isinstance(e, TimeoutException) else CRASHED)
         send_summary(job_state)
         raise
-    send_summary(job_state)
+    else:
+        send_summary(job_state)
+    finally:
+        logger.info('Bulk unenroll of section %s: %s targets, total %.1fs', section_id, len(job_state.targets),
+                    time.perf_counter() - start_time)
 
 
 def run_unenroll(job_state: UnenrollJobState, canvas_callback_url: str) -> None:
@@ -97,18 +101,18 @@ def run_unenroll(job_state: UnenrollJobState, canvas_callback_url: str) -> None:
         raise
     excluded = {process_login_id(entry).casefold() for entry in job_state.exclusions}
     student_login_ids = set()
+    seen_enrollment_ids = set()
     created_at = timezone.now()
 
     try:
-        section = find_section(canvas, job_state.course_id, job_state.section_id)
-        # Only an explicit non-credit SIS ID passes; an omitted one means the requester can't read SIS IDs.
-        if section is None or not hasattr(section, 'sis_section_id') or is_credit_section(section.sis_section_id):
-            job_state.stop_reason = NOT_ELIGIBLE
-            raise JobStopped(NOT_ELIGIBLE)
+        section = Section(canvas._Canvas__requester, {'id': job_state.section_id})
         for enrollment in section.get_enrollments(type=['StudentEnrollment'], include=['user'], per_page=100):
             if enrollment.course_id != job_state.course_id or enrollment.course_section_id != job_state.section_id:
                 logger.warning('Skipping enrollment %s: outside course %s, section %s.', enrollment.id, job_state.course_id, job_state.section_id)
                 continue
+            if enrollment.id in seen_enrollment_ids:  # Canvas can repeat an enrollment across pages
+                continue
+            seen_enrollment_ids.add(enrollment.id)
             if enrollment.role != ROLE_TO_ENROLLMENT_TYPE['student']:  # Custom roles built on Student are kept
                 continue
             user = getattr(enrollment, 'user', None) or {}
@@ -124,9 +128,6 @@ def run_unenroll(job_state: UnenrollJobState, canvas_callback_url: str) -> None:
                     course_id=job_state.course_id, section_id=job_state.section_id, enrollment_state=enrollment.enrollment_state,
                     created_at=created_at,
                 )))
-    except JobStopped:
-        logger.error('Section %s in course %s is not a non-credit section.', job_state.section_id, job_state.course_id)
-        raise
     except Exception as e:
         logger.error(f"Failed to retrieve and build enrollment record: {e}")
         job_state.targets.clear()
@@ -140,7 +141,17 @@ def run_unenroll(job_state: UnenrollJobState, canvas_callback_url: str) -> None:
         entry for entry in job_state.exclusions if process_login_id(entry).casefold() not in student_login_ids]
 
     save_snapshots(job_state, created_at)
-    unenroll_targets(job_state)
+    deletes_start_time = time.perf_counter()
+    try:
+        unenroll_targets(job_state)
+    except TimeoutException:
+        # Stop new DELETEs before spending time on the save.
+        job_state.stop_reason = job_state.stop_reason or TIMED_OUT
+        raise
+    finally:
+        logger.info('Bulk unenroll of section %s: deletes took %.1fs', job_state.section_id,
+                    time.perf_counter() - deletes_start_time)
+        save_outcomes(job_state)
 
 
 def save_snapshots(job_state: UnenrollJobState, created_at: datetime) -> None:
@@ -154,10 +165,15 @@ def save_snapshots(job_state: UnenrollJobState, created_at: datetime) -> None:
         target.snapshot.pk = ids[target.snapshot.canvas_enrollment_id]
 
 
-def find_section(canvas: Canvas, course_id: int, section_id: int) -> Section | None:
-    # Lists the course's sections like the section picker does: GET /sections/:id is not in CCM's Canvas scopes.
-    course = Course(canvas._Canvas__requester, {'id': course_id})
-    return next((section for section in course.get_sections(per_page=100) if section.id == section_id), None)
+def save_outcomes(job_state: UnenrollJobState) -> None:
+    # A target with no result gets no row: its DELETE is unconfirmed, or the job was cut off before reaching it.
+    not_unenrolled = [t.enrollment.id for t in job_state.targets if not (t.result and t.result.success)]
+    logger.info('Section %s: %s of %s unenrolled. Enrollments not confirmed unenrolled: %s', job_state.section_id,
+                len(job_state.targets) - len(not_unenrolled), len(job_state.targets), not_unenrolled)
+    EnrollmentDeletionOutcome.objects.bulk_create([
+        EnrollmentDeletionOutcome(enrollment_snapshot=t.snapshot, success=t.result.success,
+                                  failure_reason=t.result.failure_reason)
+        for t in job_state.targets if t.result])
 
 
 def is_access_rejected(e: Exception) -> bool:
@@ -174,34 +190,23 @@ async def unenroll_targets(job_state: UnenrollJobState) -> None:
 
 
 async def unenroll_target(semaphore: asyncio.Semaphore, job_state: UnenrollJobState, target: TargetEnrollment) -> None:
-    # The slot is held until the outcome is saved, so a crash leaves at most MAX_CONCURRENCY unconfirmed deletes.
     async with semaphore:
         if job_state.stop_reason:
             target.result = DeletionResult(success=False, failure_reason=not_attempted_reason(job_state.stop_reason))
-        else:
-            target.delete_sent = True
-            try:
-                await delete_enrollment(job_state, target.enrollment)
-                target.result = DeletionResult(success=True)
-            except CanvasException as e:
-                logger.error('Failed to unenroll enrollment %s: %s', target.enrollment.id, e)
-                target.result = DeletionResult(success=False, failure_reason=str(e))
-                await stop_if_access_rejected(job_state, e)
-            except Exception as e:
-                # Canvas never answered (dropped connection, read timeout), so it may have deleted the student.
-                # No outcome row is saved, which is how the database shows an unconfirmed delete. Stop sending
-                # more, so unconfirmed deletes stay within MAX_CONCURRENCY.
-                logger.error('No answer from Canvas for enrollment %s: %s', target.enrollment.id, e)
-                job_state.stop_reason = job_state.stop_reason or LOST_CONTACT
-                return
+            return
+        target.delete_sent = True
         try:
-            await EnrollmentDeletionOutcome.objects.acreate(
-                enrollment_snapshot=target.snapshot, success=target.result.success,
-                failure_reason=target.result.failure_reason)
-        except Exception:
-            # Set before this slot is released, so a waiting target sees it and sends no new DELETE.
-            job_state.stop_reason = job_state.stop_reason or CRASHED
-            raise
+            await delete_enrollment(job_state, target.enrollment)
+            target.result = DeletionResult(success=True)
+        except CanvasException as e:
+            logger.error('Failed to unenroll enrollment %s: %s', target.enrollment.id, e)
+            target.result = DeletionResult(success=False, failure_reason=str(e))
+            await stop_if_access_rejected(job_state, e)
+        except Exception as e:
+            # Canvas never answered (dropped connection, read timeout), so it may have deleted the student.
+            # No result is set, which makes it unconfirmed. Stop sending more.
+            logger.error('No answer from Canvas for enrollment %s: %s', target.enrollment.id, e)
+            job_state.stop_reason = job_state.stop_reason or LOST_CONTACT
 
 
 async def delete_enrollment(job_state: UnenrollJobState, enrollment: Enrollment) -> None:

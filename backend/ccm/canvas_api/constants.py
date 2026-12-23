@@ -34,7 +34,5 @@ SECTION_READ_FAILED = ("No students were unenrolled: Canvas couldn't list the se
                        "Resubmit; if it fails again, reply to this email.")
 CRASHED = 'Canvas Course Manager hit an error and stopped. Resubmit to unenroll the remaining students.'
 TIMED_OUT = 'Canvas Course Manager stopped at its 15-minute limit. Resubmit to unenroll the remaining students.'
-NOT_ELIGIBLE = ("No students were unenrolled: only non-credit sections can be bulk unenrolled, and this one is an official "
-                "MPathways section or Canvas Course Manager couldn't confirm it isn't.")
 LOST_CONTACT = 'Canvas Course Manager lost contact with Canvas and stopped. Resubmit to unenroll the remaining students.'
 UNCONFIRMED_REASON = 'Canvas Course Manager stopped before confirming deletion. The student may already be unenrolled.'
