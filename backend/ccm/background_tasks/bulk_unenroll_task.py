@@ -53,7 +53,8 @@ class TargetEnrollment:
 
 @dataclass
 class UnenrollJobState:
-    """What one Bulk Unenroll task knows, kept in memory"""
+    """What one Bulk Unenroll task knows, kept in memory."""
+    
     course_id: int
     section_id: int
     user: User
